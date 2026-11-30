@@ -6,6 +6,7 @@ import lombok.NoArgsConstructor;
 
 import java.util.List;
 import java.util.Map;
+import java.time.LocalDateTime;
 
 /**
  * <h2>文档切片预览响应 VO</h2>
@@ -64,6 +65,12 @@ public class KnowledgeDocumentChunksVO {
 
         /** 片段向量化状态文案：pending / processing / completed / failed */
         private String vectorStatusText;
+
+        /** 片段向量化失败原因（成功/处理中为 null） */
+        private String vectorError;
+
+        /** 片段状态最后更新时间（用于判断处理中是否超时） */
+        private LocalDateTime updatedAt;
 
         /** 层级路径（如 "第一章 > 1.1 概述"） */
         private String contextPrefix;

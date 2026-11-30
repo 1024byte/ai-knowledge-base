@@ -95,7 +95,7 @@ public class DocumentChunkerService implements DocumentSplitter {
     /**
      * <h3>按切片策略分派</h3>
      *
-     * <p>知识库文档切片的统一入口：{@code AUTO} 走内容路由（按文档内容自动识别推荐），
+     * <p>知识库文档切片的统一入口：{@code AUTO} 走统一参数切分（Excel/CSV 按行切分），
      * 其余四种手动策略走通用切分器，保证预览、快速切片、正式向量化三处结果一致。</p>
      *
      * @param customDocument 待切分文档（含文件名/格式/内容）

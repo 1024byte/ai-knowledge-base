@@ -52,7 +52,6 @@ public class SecurityConfig {
                         ).permitAll()
                         .requestMatchers("/api/documents/**").permitAll()
                         .requestMatchers("/api/chat/**").authenticated()
-                        .requestMatchers("/api/eval/**").permitAll()
                         .requestMatchers("/api/auth/debug/fix-password/**").permitAll()
                         .requestMatchers(
                                 "/actuator/**",

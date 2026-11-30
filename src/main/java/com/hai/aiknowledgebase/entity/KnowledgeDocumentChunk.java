@@ -64,6 +64,9 @@ public class KnowledgeDocumentChunk {
     /** 片段向量化状态：0=待处理, 1=处理中, 2=已完成, 3=失败 */
     private Integer vectorStatus;
 
+    /** 片段向量化失败原因（成功/处理中为 null） */
+    private String vectorError;
+
     @TableField(fill = FieldFill.INSERT)
     private LocalDateTime createdAt;
 

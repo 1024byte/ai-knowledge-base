@@ -31,7 +31,4 @@ public class KnowledgeBaseVO {
     // ==================== 高级配置（knowledge_base_config 表） ====================
 
     private String splitStrategy;
-    private String embeddingModel;
-    private Integer retrievalTopK;
-    private Double similarityThreshold;
 }

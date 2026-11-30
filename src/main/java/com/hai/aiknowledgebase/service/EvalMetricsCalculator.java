@@ -83,6 +83,7 @@ public final class EvalMetricsCalculator {
             int limit = Math.min(k, docSequence.size());
             Set<Long> uniqueDocs = new LinkedHashSet<>();
             Set<Long> uniqueRelevant = new LinkedHashSet<>();
+            Set<Long> scoredDocs = new LinkedHashSet<>();
             double dcg = 0.0;
             for (int i = 0; i < limit; i++) {
                 Long docId = docSequence.get(i);
@@ -90,9 +91,12 @@ public final class EvalMetricsCalculator {
                     continue;
                 }
                 uniqueDocs.add(docId);
+                if (!scoredDocs.add(docId)) {
+                    continue;
+                }
                 if (relevant.contains(docId)) {
                     uniqueRelevant.add(docId);
-                    dcg += 1.0 / log2(i + 2.0);
+                    dcg += 1.0 / log2(scoredDocs.size() + 1.0);
                 }
             }
             hitAtK.put(String.valueOf(k), !uniqueRelevant.isEmpty());

@@ -45,6 +45,8 @@ import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 
@@ -90,6 +92,15 @@ public class ChatService {
     @Value("${chat.retrieval.top-k:15}")
     private int topK;
 
+    /**
+     * 传给检索层的 minScore 哨兵值：≤0 表示不指定，由检索层回退到服务端参数管理默认值
+     * （retrieval.vectorMinScore）。前端不再暴露该参数。
+     */
+    private static final double SERVER_DEFAULT_MIN_SCORE = -1;
+
+    /** 落库时片段正文快照的最大字符数，控制 chat_history.source_info 行体积；完整正文按 chunkId 回查 */
+    private static final int SOURCE_CONTENT_SNAPSHOT_LIMIT = 500;
+
     private static final String SYSTEM_PROMPT = """
             你是一个严格基于文档的问答助手。请根据下方【参考资料】回答【问题】。
 
@@ -97,7 +108,8 @@ public class ChatService {
             1. **仅依据参考资料作答**：每一个结论、数据、事实都必须能在参考资料中找到原文依据
             2. **禁止使用外部知识**：不得引入参考资料中没有的专业知识、常识推断或主观判断
             3. **禁止编造**：如果参考资料不包含某条信息，直接说"文档未提及"，不要猜测或推理补充
-            4. **逐条标注出处**：对于复杂问题，每个关键结论后标注引用片段（用【】括起来）
+            4. **必须内联标注引用编号**：参考资料中每个片段都有编号，格式为 [n]（如 [1]、[2]）。你在回答中引用某条事实时，必须在该事实所在句子的末尾标注对应编号，例如："公司年假为 10 天 [3]"。可同时引用多个片段，如 [1][2] 或 [1,2]。
+            5. **只允许使用给定编号**：不得编造参考资料中不存在的编号；没有依据的内容不要标注编号。
 
             ## 回答格式
             - 优先使用分点列举，保持简洁
@@ -231,20 +243,17 @@ public class ChatService {
      * @param sessionId 会话 ID，由前端生成（如 "user-001"），用于关联多轮对话历史
      * @param question  用户原始问题，不可为空
      * @param userId    当前用户 ID（可为 null，表示匿名模式）
+     * @param kbId      知识库 ID（可为 null，表示在当前用户可见知识库范围内检索）
      * @return 包含 AI 回答、来源引用和会话 ID 的响应对象
      */
     @Timed("RAG 全流程")
-    public HaiChatResponse chat(String sessionId, String question, Long userId,
-                               Integer requestTopK, Double requestMinScore, Long kbId) {
-        double effectiveMinScore = (requestMinScore != null) ? requestMinScore : -1;
+    public HaiChatResponse chat(String sessionId, String question, Long userId, Long kbId) {
         long startTime = System.currentTimeMillis();
 
         // 知识库隔离：指定 kbId 时校验权限；未指定时回退到当前用户可见的知识库范围
         Set<Long> kbIds = resolveSearchScope(userId, kbId);
-        // topK：请求指定优先，其次全局动态参数（retrieval.topK），最后 yml 兜底
-        int effectiveTopK = (requestTopK != null && requestTopK > 0)
-                ? requestTopK
-                : paramValueProvider.getInt("retrieval.topK", this.topK);
+        // 检索参数统一由服务端参数管理控制（retrieval.topK / retrieval.vectorMinScore），不暴露给前端
+        int effectiveTopK = paramValueProvider.getInt("retrieval.topK", this.topK);
 
         // 步骤0：查询改写（含指代消解，使用对话历史）
         // 0.1 获取当前会话的 ChatMemory，提取最近 2 轮对话历史
@@ -275,18 +284,20 @@ public class ChatService {
         List<RankedResult> rankedResults;
         boolean multiQueryEnabled = paramValueProvider.getBoolean("queryRewrite.multiQueryEnabled", true);
         if (multiQueryEnabled && subQueries != null && !subQueries.isEmpty()) {
-            rankedResults = multiQueryRetrieve(searchQuery, subQueries, effectiveTopK, effectiveMinScore, expandKeywords, excludeKeywords, kbIds);
+            rankedResults = multiQueryRetrieve(searchQuery, subQueries, effectiveTopK, SERVER_DEFAULT_MIN_SCORE, expandKeywords, excludeKeywords, kbIds);
             log.info("多子查询检索: {} 个子查询, 合并后 {} 个片段", subQueries.size(), rankedResults.size());
         } else {
             if (subQueries != null && !subQueries.isEmpty() && !multiQueryEnabled) {
                 log.info("多子查询检索已禁用，回退单查询: {} 个子查询被忽略", subQueries.size());
             }
-            rankedResults = retrievalCoordinator.retrieveSegments(searchQuery, effectiveTopK, effectiveMinScore, expandKeywords, excludeKeywords, kbIds);
+            rankedResults = retrievalCoordinator.retrieveSegments(searchQuery, effectiveTopK, SERVER_DEFAULT_MIN_SCORE, expandKeywords, excludeKeywords, kbIds);
             log.info("检索到 {} 个相关文档片段", rankedResults.size());
         }
         List<TextSegment> segments = rankedResults.stream()
                 .map(RankedResult::getSegment)
                 .collect(Collectors.toList());
+        // 片段引用 → 检索分数映射（用于 SourceSegment.score，score 不在 metadata 中）
+        Map<TextSegment, Double> scoreMap = buildScoreMap(rankedResults);
 
         // 步骤2：构建上下文（Token 预算制：按片段顺序填入，超出预算截断或丢弃）
         ContextBuildResult contextResult = buildContextWithinBudget(segments, maxContextTokens);
@@ -294,6 +305,11 @@ public class ChatService {
         log.info("上下文构建: {}/{} 个片段使用, {}/{} token 预算",
                 contextResult.usedSegments(), segments.size(),
                 contextResult.usedTokens(), maxContextTokens);
+
+        // 生成本轮消息 ID，缓存全量命中片段（带引用编号，与 context 中 [n] 一一对应）供前端查询
+        String messageId = UUID.randomUUID().toString();
+        List<SourceSegment> allSourceSegments = buildSourceSegments(contextResult.usedSegmentsList(), scoreMap);
+        sourceSegmentCache.put(messageId, allSourceSegments);
 
         // 步骤3：构建用户 Prompt（精简模板：参考资料 + 问题）
         String userPrompt = buildPrompt(context, question);
@@ -312,20 +328,14 @@ public class ChatService {
         // 步骤5：调用 LLM 生成回答
         String answer = callLLM(allMessages);
 
-        // 步骤6：提取来源引用（从检索片段的 metadata.source 去重）
-        List<String> sources = segments.stream()
-                .map(seg -> {
-                    Object source = seg.metadata().getString("source");
-                    return source != null ? source.toString() : null;
-                })
-                .filter(Objects::nonNull)
-                .distinct()
-                .collect(Collectors.toList());
-
-        String messageId = UUID.randomUUID().toString();
-
+        // 步骤6：方案D —— 提取回答中实际引用的 [n] 编号，只保留被真正引用的来源片段
+        Set<Integer> cited = extractCitedIndexes(answer);
+        List<SourceSegment> filteredSegments = filterByCitations(allSourceSegments, cited);
+        sourceSegmentCache.put(messageId, filteredSegments);
+        log.info("引用过滤: 回答标注编号={}, 命中片段 {}/{}", cited, filteredSegments.size(), allSourceSegments.size());
         // 步骤7：原子写入 DB + ChatMemory（失败时回滚 DB 中的 user 消息）
-        saveMessageWithMemory(sessionId, messageId, question, userPrompt, answer, sources, chatMemory, userId, kbId);
+        // 直接落库结构化引用片段，历史消息可离线回看编号、正文快照与预览链接
+        saveMessageWithMemory(sessionId, messageId, question, userPrompt, answer, filteredSegments, chatMemory, userId, kbId);
 
         long processingTime = System.currentTimeMillis() - startTime;
         log.info("回答生成完成，耗时 {} ms", processingTime);
@@ -334,7 +344,12 @@ public class ChatService {
                 .sessionId(sessionId)
                 .messageId(messageId)
                 .answer(answer)
-                .sources(sources)
+                .sources(filteredSegments.stream()
+                        .map(SourceSegment::getSource)
+                        .filter(Objects::nonNull)
+                        .distinct()
+                        .collect(Collectors.toList()))
+                .sourceSegments(filteredSegments)
                 .build();
     }
 
@@ -347,20 +362,17 @@ public class ChatService {
      * @param sessionId 会话 ID
      * @param question  用户原始问题
      * @param userId    当前用户 ID（可为 null）
+     * @param kbId      知识库 ID（可为 null，表示在当前用户可见知识库范围内检索）
      * @return SseEmitter 流式响应对象
      */
-    public SseEmitter chatStream(String sessionId, String question, Long userId,
-                                  Integer requestTopK, Double requestMinScore, Long kbId) {
-        double effectiveMinScore = (requestMinScore != null) ? requestMinScore : -1;
+    public SseEmitter chatStream(String sessionId, String question, Long userId, Long kbId) {
         SseEmitter emitter = new SseEmitter(120_000L);
         String messageId = UUID.randomUUID().toString();
 
         // 知识库隔离：指定 kbId 时校验权限；未指定时回退到当前用户可见的知识库范围
         Set<Long> kbIds = resolveSearchScope(userId, kbId);
-        // topK：请求指定优先，其次全局动态参数（retrieval.topK），最后 yml 兜底
-        int effectiveTopK = (requestTopK != null && requestTopK > 0)
-                ? requestTopK
-                : paramValueProvider.getInt("retrieval.topK", this.topK);
+        // 检索参数统一由服务端参数管理控制（retrieval.topK / retrieval.vectorMinScore），不暴露给前端
+        int effectiveTopK = paramValueProvider.getInt("retrieval.topK", this.topK);
 
         chatTaskExecutor.execute(() -> {
             try {
@@ -387,29 +399,32 @@ public class ChatService {
                 List<RankedResult> rankedResults;
                 boolean multiQueryEnabled = paramValueProvider.getBoolean("queryRewrite.multiQueryEnabled", true);
                 if (multiQueryEnabled && subQueries != null && !subQueries.isEmpty()) {
-                    rankedResults = multiQueryRetrieve(searchQuery, subQueries, effectiveTopK, effectiveMinScore, expandKeywords, excludeKeywords, kbIds);
+                    rankedResults = multiQueryRetrieve(searchQuery, subQueries, effectiveTopK, SERVER_DEFAULT_MIN_SCORE, expandKeywords, excludeKeywords, kbIds);
                     log.info("多子查询检索(stream): {} 个子查询, 合并后 {} 个片段", subQueries.size(), rankedResults.size());
                 } else {
                     if (subQueries != null && !subQueries.isEmpty() && !multiQueryEnabled) {
                         log.info("多子查询检索已禁用(stream)，回退单查询: {} 个子查询被忽略", subQueries.size());
                     }
-                    rankedResults = retrievalCoordinator.retrieveSegments(searchQuery, effectiveTopK, effectiveMinScore, expandKeywords, excludeKeywords, kbIds);
+                    rankedResults = retrievalCoordinator.retrieveSegments(searchQuery, effectiveTopK, SERVER_DEFAULT_MIN_SCORE, expandKeywords, excludeKeywords, kbIds);
                     log.info("检索到(stream) {} 个相关文档片段", rankedResults.size());
                 }
-
-                // 缓存命中片段，供前端 /api/chat/sources/{messageId} 接口查询
-                List<SourceSegment> sourceSegments = buildSourceSegments(rankedResults);
-                sourceSegmentCache.put(messageId, sourceSegments);
 
                 List<TextSegment> segments = rankedResults.stream()
                         .map(RankedResult::getSegment)
                         .collect(Collectors.toList());
+                // 片段引用 → 检索分数映射（用于 SourceSegment.score，score 不在 metadata 中）
+                final Map<TextSegment, Double> scoreMap = buildScoreMap(rankedResults);
 
                 ContextBuildResult contextResult = buildContextWithinBudget(segments, maxContextTokens);
                 String context = contextResult.context();
                 log.info("上下文构建(stream): {}/{} 个片段使用, {}/{} token 预算",
                         contextResult.usedSegments(), segments.size(),
                         contextResult.usedTokens(), maxContextTokens);
+
+                // 缓存全量命中片段（带引用编号，与 context 中 [n] 一一对应），供前端查询；
+                // LLM 生成完成后按回答中实际引用的编号过滤并覆盖此缓存（方案D）
+                final List<SourceSegment> allSourceSegments = buildSourceSegments(contextResult.usedSegmentsList(), scoreMap);
+                sourceSegmentCache.put(messageId, allSourceSegments);
 
                 String userPrompt = buildPrompt(context, question);
 
@@ -424,19 +439,13 @@ public class ChatService {
                 log.info("LLM 流式输入: 历史消息={}, 上下文={}/{}, 总估算 token={}",
                         historyMessages.size(), contextResult.usedTokens(), maxContextTokens, totalTokens);
 
-                List<String> sources = segments.stream()
-                        .map(seg -> {
-                            Object source = seg.metadata().getString("source");
-                            return source != null ? source.toString() : null;
-                        })
-                        .filter(Objects::nonNull)
-                        .distinct()
-                        .collect(Collectors.toList());
-
                 // ===== 发送 start 事件（携带 messageId 供前端查询来源片段） =====
                 emitter.send(SseEmitter.event()
                         .name("start")
                         .data("{\"sessionId\":\"" + sessionId + "\",\"messageId\":\"" + messageId + "\"}"));
+
+                // 方案C：主动推送全量来源片段，前端可即时展示引用侧栏（无需等待回答完成）
+                sendSourcesEvent(emitter, allSourceSegments, "sources");
 
                 // ===== 步骤5：流式 LLM 生成 =====
                 StringBuilder fullAnswer = new StringBuilder();
@@ -462,7 +471,17 @@ public class ChatService {
                     public void onCompleteResponse(ChatResponse response) {
                         try {
                             long elapsed = System.currentTimeMillis() - startTime;
-                            log.info("LLM 流式生成完成，耗时 {} ms, 总字符数 {}", elapsed, fullAnswer.length());
+                            String answerText = fullAnswer.toString();
+                            log.info("LLM 流式生成完成，耗时 {} ms, 总字符数 {}", elapsed, answerText.length());
+
+                            // 方案D：提取回答中实际引用的 [n] 编号，只保留被真正引用的来源片段并更新缓存
+                            Set<Integer> cited = extractCitedIndexes(answerText);
+                            List<SourceSegment> filteredSegments = filterByCitations(allSourceSegments, cited);
+                            sourceSegmentCache.put(messageId, filteredSegments);
+                            log.info("引用过滤(stream): 回答标注编号={}, 命中片段 {}/{}",
+                                    cited, filteredSegments.size(), allSourceSegments.size());
+                            // 方案C：推送过滤后的精确来源片段，覆盖前端此前展示的全量列表
+                            sendSourcesEvent(emitter, filteredSegments, "sources");
 
                             emitter.send(SseEmitter.event()
                                     .name("done")
@@ -471,7 +490,7 @@ public class ChatService {
                             CompletableFuture.runAsync(() -> {
                                 try {
                                     saveMessageWithMemory(sessionId, messageId, question, userPrompt,
-                                            fullAnswer.toString(), sources, chatMemory, userId, kbId);
+                                            answerText, filteredSegments, chatMemory, userId, kbId);
                                 } catch (Exception e) {
                                     log.error("流式回答消息保存失败: sessionId={}", sessionId, e);
                                 }
@@ -520,21 +539,17 @@ public class ChatService {
         saveMessage(sessionId, null, role, content, null, null, null);
     }
 
-    private void saveMessage(String sessionId, String role, String content, List<String> sources) {
+    private void saveMessage(String sessionId, String role, String content, List<SourceSegment> sources) {
         saveMessage(sessionId, null, role, content, sources, null, null);
     }
 
-    private void saveMessage(String sessionId, String messageId, String role, String content, List<String> sources, Long userId, Long kbId) {
-        String sourceInfo = null;
-        if (sources != null && !sources.isEmpty()) {
-            sourceInfo = Json.toJson(sources);
-        }
+    private void saveMessage(String sessionId, String messageId, String role, String content, List<SourceSegment> sources, Long userId, Long kbId) {
         ChatHistory record = new ChatHistory();
         record.setSessionId(sessionId);
         record.setMessageId(messageId);
         record.setRole(role);
         record.setContent(content);
-        record.setSourceInfo(sourceInfo);
+        record.setSourceInfo(serializeSourceSegments(sources));
         record.setKbId(kbId);
         if (userId != null) {
             record.setUserId(userId.toString());
@@ -558,7 +573,7 @@ public class ChatService {
      * <p>注：这不是严格的 ACID 事务（跨 DB 和内存），但通过回滚 DB 记录保证了最终一致性。</p>
      */
     private void saveMessageWithMemory(String sessionId, String messageId, String question, String userPrompt,
-                                        String answer, List<String> sources, ChatMemory chatMemory,
+                                        String answer, List<SourceSegment> sources, ChatMemory chatMemory,
                                         Long userId, Long kbId) {
         saveMessage(sessionId, messageId, "user", question, null, userId, kbId);
         try {
@@ -588,22 +603,127 @@ public class ChatService {
 
     // ==================== 命中片段缓存与查询 ====================
 
+    /** 匹配回答中的引用编号块，如 [1]、[1,2]、[1，2]、[1 2] */
+    private static final Pattern CITATION_BLOCK = Pattern.compile("\\[([\\d,，\\s]+)\\]");
+
+    /** 文档预览接口相对路径模板，占位符为 document_id */
+    private static final String DOCUMENT_PREVIEW_PATH = "/api/documents/%d/content";
+
     /**
-     * 将检索结果转换为 SourceSegment 列表（按 content 去重，保留首次出现顺序）
+     * 将实际进入上下文的片段转换为带引用编号的 SourceSegment 列表。
+     *
+     * <p>编号 = 下标 + 1，与 {@link #buildContextWithinBudget} 生成的 context 中 [n] 一一对应。
+     * 不去重：即使两段文本相同，在上下文中也是不同编号，需保留独立映射供前端按编号定位原文。</p>
+     *
+     * @param usedSegments 实际进入上下文的片段（顺序即编号顺序）
+     * @param scoreMap     片段引用 → 检索分数（来自 RankedResult，按引用身份匹配）；可为 null
      */
-    private List<SourceSegment> buildSourceSegments(List<RankedResult> rankedResults) {
-        Set<String> seen = new LinkedHashSet<>();
-        return rankedResults.stream()
-                .filter(r -> {
-                    String text = r.getSegment().text();
-                    if (text == null || text.isBlank()) return false;
-                    return seen.add(text);
-                })
-                .map(r -> SourceSegment.builder()
-                        .content(r.getSegment().text())
-                        .source(r.getSegment().metadata().getString("source"))
-                        .score(r.getScore())
-                        .build())
+    private List<SourceSegment> buildSourceSegments(List<TextSegment> usedSegments,
+                                                    Map<TextSegment, Double> scoreMap) {
+        List<SourceSegment> list = new ArrayList<>();
+        int idx = 1;
+        for (TextSegment seg : usedSegments) {
+            String text = seg.text();
+            if (text == null || text.isBlank()) {
+                continue;
+            }
+            Double score = scoreMap != null ? scoreMap.get(seg) : null;
+            Long docId = readDocId(seg);
+            list.add(SourceSegment.builder()
+                    .index(idx++)
+                    .content(text)
+                    .source(seg.metadata().getString("source"))
+                    .score(score != null ? score : 0.0)
+                    .docId(docId)
+                    .chunkIndex(readChunkIndex(seg))
+                    .category(seg.metadata().getString("category"))
+                    .previewUrl(docId != null ? String.format(DOCUMENT_PREVIEW_PATH, docId) : null)
+                    .build());
+        }
+        return list;
+    }
+
+    /** 构建片段引用 → 检索分数的映射（IdentityHashMap，按对象引用匹配，避免文本相同导致覆盖） */
+    private Map<TextSegment, Double> buildScoreMap(List<RankedResult> rankedResults) {
+        Map<TextSegment, Double> map = new IdentityHashMap<>();
+        if (rankedResults != null) {
+            for (RankedResult r : rankedResults) {
+                if (r != null && r.getSegment() != null) {
+                    map.put(r.getSegment(), r.getScore());
+                }
+            }
+        }
+        return map;
+    }
+
+    /** 从 metadata 读取 document_id，兼容 Long / String 两种存储形式，缺失返回 null */
+    private Long readDocId(TextSegment seg) {
+        Object v = seg.metadata().toMap().get("document_id");
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof Number) {
+            return ((Number) v).longValue();
+        }
+        try {
+            return Long.parseLong(v.toString().trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /** 从 metadata 读取 chunk_index，缺失返回 null */
+    private Integer readChunkIndex(TextSegment seg) {
+        Object v = seg.metadata().toMap().get("chunk_index");
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof Number) {
+            return ((Number) v).intValue();
+        }
+        try {
+            return Integer.parseInt(v.toString().trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /**
+     * 从 LLM 回答正文中提取所有被引用的编号 [n]。
+     * 兼容 [1]、[1][2]、[1,2]、[1，2] 等写法。
+     */
+    private Set<Integer> extractCitedIndexes(String answer) {
+        Set<Integer> set = new LinkedHashSet<>();
+        if (answer == null || answer.isEmpty()) {
+            return set;
+        }
+        Matcher m = CITATION_BLOCK.matcher(answer);
+        while (m.find()) {
+            for (String token : m.group(1).split("[,，\\s]+")) {
+                if (token.isEmpty()) {
+                    continue;
+                }
+                try {
+                    set.add(Integer.parseInt(token.trim()));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return set;
+    }
+
+    /**
+     * 方案D：按回答中实际引用的编号过滤来源片段，只展示真正被回答引用的 chunk。
+     *
+     * <p>兜底策略：若回答未标注任何编号（模型未遵循约束），则不过滤，返回全部片段，
+     * 避免引用整体丢失，此时降级为"展示全部检索命中"的旧行为。</p>
+     */
+    private List<SourceSegment> filterByCitations(List<SourceSegment> all, Set<Integer> citedIndexes) {
+        if (citedIndexes == null || citedIndexes.isEmpty()) {
+            return all;
+        }
+        return all.stream()
+                .filter(s -> s.getIndex() != null && citedIndexes.contains(s.getIndex()))
                 .collect(Collectors.toList());
     }
 
@@ -614,8 +734,39 @@ public class ChatService {
      * @return 命中片段列表，未命中时返回空列表
      */
     public List<SourceSegment> getSources(String messageId) {
-        List<SourceSegment> segments = sourceSegmentCache.getIfPresent(messageId);
-        return segments != null ? segments : Collections.emptyList();
+        if (messageId == null || messageId.isBlank()) {
+            return Collections.emptyList();
+        }
+        // 优先读缓存（刚生成完的热数据）
+        List<SourceSegment> cached = sourceSegmentCache.getIfPresent(messageId);
+        if (cached != null) {
+            return cached;
+        }
+        // 缓存失效（TTL 过期 / 服务重启 / 多实例）时回表，保证历史消息引用可追溯
+        LambdaQueryWrapper<ChatHistory> wrapper = new LambdaQueryWrapper<>();
+        wrapper.eq(ChatHistory::getMessageId, messageId)
+                .eq(ChatHistory::getRole, "assistant")
+                .last("LIMIT 1");
+        List<SourceSegment> segments = getSegmentsFromChat(chatHistoryMapper.selectOne(wrapper));
+        if (!segments.isEmpty()) {
+            sourceSegmentCache.put(messageId, segments);
+        }
+        return segments;
+    }
+
+    /**
+     * 方案C：通过 SSE 主动推送来源片段给前端，避免前端再发一次 /sources 请求。
+     *
+     * @param emitter  SSE 发射器
+     * @param segments 来源片段列表（序列化为 JSON 数组）
+     * @param name     事件名（首次推全量用 "sources"，过滤后再推一次覆盖前端展示）
+     */
+    private void sendSourcesEvent(SseEmitter emitter, List<SourceSegment> segments, String name) {
+        try {
+            emitter.send(SseEmitter.event().name(name).data(Json.toJson(segments)));
+        } catch (IOException e) {
+            log.warn("SSE 推送 {} 事件失败, 客户端可能已断开", name, e);
+        }
     }
 
 
@@ -644,13 +795,80 @@ public class ChatService {
 
         return list.stream()
                 .filter(record -> record.getKbId() == null || visibleKbIds.contains(record.getKbId()))
-                .map(record -> new ChatMessageDTO(
-                        record.getRole(),
-                        record.getContent(),
-                        record.getCreateTime(),
-                        getStringListFromChat(record)
-                ))
+                .map(record -> {
+                    ChatMessageDTO dto = new ChatMessageDTO();
+                    dto.setRole(record.getRole());
+                    dto.setContent(record.getContent());
+                    dto.setCreateTime(record.getCreateTime());
+                    // 旧字段：仅文件名，保留兼容
+                    dto.setSources(getStringListFromChat(record));
+                    // 新字段：结构化引用片段（编号/正文快照/预览链接），历史消息可直接渲染角标
+                    dto.setSourceSegments(getSegmentsFromChat(record));
+                    return dto;
+                })
                 .collect(Collectors.toList());
+    }
+
+    /**
+     * 将结构化引用片段序列化为 {@code source_info} 存储内容。
+     *
+     * <p>正文快照按 {@link #SOURCE_CONTENT_SNAPSHOT_LIMIT} 截断，避免长片段导致行膨胀；
+     * 完整正文可在需要时按 {@code chunkId}/{@code docId} 回查。</p>
+     */
+    private static String serializeSourceSegments(List<SourceSegment> segments) {
+        if (segments == null || segments.isEmpty()) {
+            return null;
+        }
+        List<SourceSegment> snapshot = segments.stream()
+                .map(s -> SourceSegment.builder()
+                        .index(s.getIndex())
+                        .content(truncate(s.getContent(), SOURCE_CONTENT_SNAPSHOT_LIMIT))
+                        .source(s.getSource())
+                        .score(s.getScore())
+                        .docId(s.getDocId())
+                        .chunkIndex(s.getChunkIndex())
+                        .category(s.getCategory())
+                        .previewUrl(s.getPreviewUrl())
+                        .build())
+                .collect(Collectors.toList());
+        return Json.toJson(snapshot);
+    }
+
+    /**
+     * 从 {@code source_info} 解析结构化引用片段，兼容历史旧数据。
+     *
+     * <p>新格式为 {@code SourceSegment[]} JSON 数组；旧格式为文件名数组
+     * {@code ["a.pdf"]}，解析失败时降级为仅含 {@code source} 的片段。</p>
+     */
+    public static List<SourceSegment> getSegmentsFromChat(ChatHistory chatHistory) {
+        if (chatHistory == null) {
+            return Collections.emptyList();
+        }
+        String json = chatHistory.getSourceInfo();
+        if (json == null || json.isBlank()) {
+            return Collections.emptyList();
+        }
+        try {
+            List<SourceSegment> segments = OBJECT_MAPPER.readValue(json, new TypeReference<List<SourceSegment>>() {});
+            return segments != null ? segments : Collections.emptyList();
+        } catch (Exception e) {
+            // 兼容旧数据：仅文件名数组
+            try {
+                List<String> names = OBJECT_MAPPER.readValue(json, new TypeReference<List<String>>() {});
+                return names.stream()
+                        .map(name -> SourceSegment.builder().source(name).build())
+                        .collect(Collectors.toList());
+            } catch (Exception ignored) {
+                return Collections.emptyList();
+            }
+        }
+    }
+
+    private static String truncate(String text, int limit) {
+        if (text == null || text.length() <= limit) {
+            return text;
+        }
+        return text.substring(0, limit);
     }
     public static List<String> getStringListFromChat(ChatHistory chatHistory) {
         if (chatHistory == null) {
@@ -693,9 +911,13 @@ public class ChatService {
                     String lastContent = row.get("last_content") != null
                             ? String.valueOf(row.get("last_content"))
                             : null;
-                    String preview = lastContent != null && lastContent.length() > 20
-                            ? lastContent.substring(0, 20) + "..."
-                            : lastContent;
+                    // 摘要需剥离回答正文中的引用编号（[1]、[1,2]、[1，2]），避免列表预览残缺
+                    String cleaned = lastContent != null
+                            ? lastContent.replaceAll("\\[(\\d+(?:\\s*[,，]\\s*\\d+)*)\\]", "")
+                            : null;
+                    String preview = cleaned != null && cleaned.length() > 20
+                            ? cleaned.substring(0, 20) + "..."
+                            : cleaned;
 
                     Object lastActive = row.get("last_active");
                     java.time.LocalDateTime lastActiveTime = lastActive != null
@@ -704,7 +926,7 @@ public class ChatService {
 
                     return new ChatSessionDTO(
                             sessionId,
-                            preview != null ? preview : "空会话",
+                            (preview != null && !preview.isBlank()) ? preview : "空会话",
                             lastActiveTime
                     );
                 })
@@ -933,17 +1155,16 @@ public class ChatService {
      * 偶数索引（0,2,4...）放前面，奇数索引倒序（...,3,1）放后面，
      * 确保最相关的两个片段占据首尾高关注位置，缓解 LLM "lost in the middle" 问题。</p>
      */
-    private List<String> sandwichOrder(List<TextSegment> segments) {
-        List<String> texts = segments.stream().map(TextSegment::text).collect(Collectors.toList());
-        if (texts.size() <= 2) return texts;
+    private List<TextSegment> sandwichOrder(List<TextSegment> segments) {
+        if (segments.size() <= 2) return new ArrayList<>(segments);
 
-        List<String> result = new ArrayList<>();
-        for (int i = 0; i < texts.size(); i += 2) {
-            result.add(texts.get(i));
+        List<TextSegment> result = new ArrayList<>();
+        for (int i = 0; i < segments.size(); i += 2) {
+            result.add(segments.get(i));
         }
-        int start = texts.size() % 2 == 0 ? texts.size() - 1 : texts.size() - 2;
+        int start = segments.size() % 2 == 0 ? segments.size() - 1 : segments.size() - 2;
         for (int i = start; i >= 1; i -= 2) {
-            result.add(texts.get(i));
+            result.add(segments.get(i));
         }
         return result;
     }
@@ -983,45 +1204,65 @@ public class ChatService {
 
     private ContextBuildResult buildContextWithinBudget(List<TextSegment> segments, int maxTokens) {
         if (segments == null || segments.isEmpty()) {
-            return new ContextBuildResult("", 0, 0);
+            return new ContextBuildResult("", 0, 0, List.of());
         }
 
         StringBuilder contextBuilder = new StringBuilder();
+        List<TextSegment> usedList = new ArrayList<>();
         int usedTokens = 0;
         int usedSegments = 0;
-        String separator = "\n\n---\n\n";
+        String separator = "\n\n";
         int separatorTokens = tokenCountEstimator.estimateTokenCountInText(separator);
 
-        List<String> ordered = sandwichOrder(segments);
+        List<TextSegment> ordered = sandwichOrder(segments);
+        int nextIndex = 1; // 分配给下一个片段的引用编号 [n]
         for (int i = 0; i < ordered.size(); i++) {
-            String text = ordered.get(i);
-            int textTokens = tokenCountEstimator.estimateTokenCountInText(text);
-            int totalAddTokens = textTokens + (i > 0 ? separatorTokens : 0);
+            TextSegment seg = ordered.get(i);
+            String text = seg.text();
+            String blockHeader = String.format("[%d] 来源：%s\n", nextIndex, sourceLabelOf(seg));
+            String candidate = blockHeader + text;
+            int candidateTokens = tokenCountEstimator.estimateTokenCountInText(candidate);
+            boolean firstBlock = usedList.isEmpty();
+            int totalAddTokens = candidateTokens + (firstBlock ? 0 : separatorTokens);
 
             if (usedTokens + totalAddTokens <= maxTokens) {
-                if (i > 0) {
+                if (!firstBlock) {
                     contextBuilder.append(separator);
                 }
-                contextBuilder.append(text);
+                contextBuilder.append(candidate);
                 usedTokens += totalAddTokens;
+                usedList.add(seg);
+                nextIndex++;
                 usedSegments++;
             } else {
-                int remainingTokens = maxTokens - usedTokens - (i > 0 ? separatorTokens : 0);
-                if (remainingTokens > 50) {
-                    if (i > 0) {
+                int remainingTokens = maxTokens - usedTokens - (firstBlock ? 0 : separatorTokens);
+                int headerTokens = tokenCountEstimator.estimateTokenCountInText(blockHeader);
+                // 剩余预算需足以放下编号头 + 至少 50 token 的正文才值得截断塞入
+                if (remainingTokens > headerTokens + 50) {
+                    if (!firstBlock) {
                         contextBuilder.append(separator);
                     }
-                    String truncated = truncateByTokenBudget(text, remainingTokens);
-                    contextBuilder.append(truncated);
-                    usedTokens += tokenCountEstimator.estimateTokenCountInText(truncated)
-                            + (i > 0 ? separatorTokens : 0);
+                    String truncated = truncateByTokenBudget(text, remainingTokens - headerTokens);
+                    contextBuilder.append(blockHeader).append(truncated);
+                    usedTokens += tokenCountEstimator.estimateTokenCountInText(blockHeader + truncated)
+                            + (firstBlock ? 0 : separatorTokens);
+                    usedList.add(seg);
+                    nextIndex++;
                     usedSegments++;
                 }
                 break;
             }
         }
 
-        return new ContextBuildResult(contextBuilder.toString(), usedSegments, usedTokens);
+        return new ContextBuildResult(contextBuilder.toString(), usedSegments, usedTokens, usedList);
+    }
+
+    /**
+     * 取片段在提示词中展示的来源标签（优先 metadata.source，兜底"未知来源"）
+     */
+    private String sourceLabelOf(TextSegment seg) {
+        String source = seg.metadata().getString("source");
+        return (source == null || source.isBlank()) ? "未知来源" : source;
     }
 
     /**
@@ -1232,7 +1473,13 @@ public class ChatService {
 
     /**
      * 上下文构建结果
+     *
+     * @param context         已带 [n] 编号与来源标注的上下文文本
+     * @param usedSegments    实际进入上下文的片段数量
+     * @param usedTokens      上下文消耗的 token 数
+     * @param usedSegmentsList 实际进入上下文的片段列表，顺序与 context 中的 [n] 编号一一对应（编号 = 下标 + 1）
      */
-    private record ContextBuildResult(String context, int usedSegments, int usedTokens) {
+    private record ContextBuildResult(String context, int usedSegments, int usedTokens,
+                                      List<TextSegment> usedSegmentsList) {
     }
 }

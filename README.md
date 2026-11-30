@@ -181,7 +181,6 @@ ai-knowledge-base/
 │   ├── chatstore/                          # 会话持久化
 │   │   └── PersistentChatMemoryStore.java  # PostgreSQL 会话存储
 │   ├── common/                             # 通用组件
-│   │   ├── ContentAnalyzer.java            # 内容分析器
 │   │   ├── CustomDocument.java             # 自定义文档模型
 │   │   ├── DocumentTypeClassifier.java     # 文档类型分类
 │   │   ├── FileUtils.java                  # 文件工具类
@@ -192,7 +191,7 @@ ai-knowledge-base/
 │   │   ├── AsyncConfig.java                # 异步线程池配置
 │   │   ├── CacheConfig.java                # Caffeine 缓存配置
 │   │   ├── ChatModelConfig.java            # LLM 模型配置
-│   │   ├── ChunkingConfig.java             # 切片参数配置
+│   │   ├── ChunkingConfig.java             # 切片常量（父上下文窗口）
 │   │   ├── CorsConfig.java                 # 跨域配置
 │   │   └── VectorStoreConfig.java          # PGVector 配置
 │   ├── controller/                         # 控制器
@@ -217,7 +216,7 @@ ai-knowledge-base/
 │       ├── DocumentChunkerService.java     # 文档切片服务
 │       ├── DocumentHashService.java        # 哈希去重服务
 │       ├── DocumentParserService.java      # 文档解析服务
-│       ├── DocumentRouter.java             # 文档路由（分块策略）
+│       ├── DocumentRouter.java             # 文档路由（格式分派 + 统一切片参数）
 │       ├── DocumentService.java            # 文档管理服务
 │       ├── DocumentStatusSseService.java   # SSE 状态推送服务
 │       ├── HybridSearchService.java        # 混合检索服务（BM25+向量+RRF）

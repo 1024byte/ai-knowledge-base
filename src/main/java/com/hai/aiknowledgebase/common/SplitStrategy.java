@@ -9,7 +9,7 @@ import lombok.Getter;
  * 各策略含义：</p>
  * <table>
  *   <tr><th>枚举</th><th>code</th><th>说明</th></tr>
- *   <tr><td>AUTO</td><td>auto</td><td>系统按文档内容自动识别并推荐（走内容路由）</td></tr>
+ *   <tr><td>AUTO</td><td>auto</td><td>系统默认：统一切片参数（Excel/CSV 按行切分）</td></tr>
  *   <tr><td>RECURSIVE</td><td>recursive</td><td>递归字符分割（通用兜底）</td></tr>
  *   <tr><td>SENTENCE</td><td>sentence</td><td>按句子分割（短句密集文本）</td></tr>
  *   <tr><td>PARAGRAPH</td><td>paragraph</td><td>按段落分割（无标题纯文本长文）</td></tr>
@@ -19,7 +19,7 @@ import lombok.Getter;
 @Getter
 public enum SplitStrategy {
 
-    AUTO("auto", "自动（系统识别文档内容推荐）"),
+    AUTO("auto", "自动（统一切片参数）"),
     RECURSIVE("recursive", "递归字符分割"),
     SENTENCE("sentence", "按句子分割"),
     PARAGRAPH("paragraph", "按段落分割"),

@@ -23,12 +23,16 @@ public class DocumentVectorStatusReconcileTask {
     private final KnowledgeDocumentService knowledgeDocumentService;
 
     /**
-     * 每 5 分钟执行一次兜底聚合。
+     * 每 5 分钟执行一次兜底：先重置超时未完成的片段，再聚合文档状态。
      *
-     * <p>仅在扫描到处于「向量化中」的文档时才输出日志，避免空转噪声。</p>
+     * <p>仅在扫描到异常数据时才输出日志，避免空转噪声。</p>
      */
     @Scheduled(fixedDelay = 5 * 60 * 1000)
     public void reconcileStaleVectorStatus() {
+        int reset = knowledgeDocumentService.resetStaleProcessingChunks();
+        if (reset > 0) {
+            log.warn("片段向量化超时兜底完成: 重置 {} 个片段", reset);
+        }
         int scanned = knowledgeDocumentService.reconcileStaleVectorStatus();
         if (scanned > 0) {
             log.info("文档向量化状态兜底聚合完成: 扫描 {} 个向量化中文档", scanned);

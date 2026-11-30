@@ -1,6 +1,7 @@
 package com.hai.aiknowledgebase.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hai.aiknowledgebase.common.CustomDocument;
 import com.hai.aiknowledgebase.common.HashType;
@@ -84,6 +85,9 @@ import static com.hai.aiknowledgebase.common.FileUtils.*;
 @Service
 @RequiredArgsConstructor
 public class KnowledgeDocumentService {
+
+    /** 片段处于「处理中」超过该分钟数视为卡死，允许手动重新触发 */
+    private static final long REVECTORIZE_STALE_MINUTES = 10;
 
     private final KnowledgeDocumentMapper knowledgeDocumentMapper;
     private final KnowledgeDocumentChunkMapper knowledgeDocumentChunkMapper;
@@ -883,6 +887,8 @@ public class KnowledgeDocumentService {
         item.setEnabled(chunk.getEnabled() == null || chunk.getEnabled());
         item.setVectorStatus(chunk.getVectorStatus());
         item.setVectorStatusText(mapChunkVectorStatus(chunk.getVectorStatus()));
+        item.setVectorError(chunk.getVectorError());
+        item.setUpdatedAt(chunk.getUpdatedAt());
         item.setContextPrefix(chunk.getContextPrefix());
 
         Map<String, String> meta = new java.util.HashMap<>();
@@ -1888,6 +1894,7 @@ public class KnowledgeDocumentService {
         boolean textChanged = oldText == null || !oldText.equals(text);
         if (textChanged) {
             chunk.setVectorStatus(VectorStatus.CHUNK_PENDING);
+            chunk.setVectorError(null);
         }
 
         knowledgeDocumentChunkMapper.updateById(chunk);
@@ -2148,17 +2155,76 @@ public class KnowledgeDocumentService {
     /**
      * <h3>重新向量化单个片段（手动触发）</h3>
      *
-     * <p>校验权限后异步触发 {@link #revectorizeChunkAsync}，删除旧向量重新嵌入、
-     * 重建 BM25 索引并向上聚合文档状态。片段正在处理中时拒绝重复触发。</p>
+     * <p>同步置为「处理中」后异步触发 {@link #revectorizeChunkAsync}，删除旧向量重新嵌入、
+     * 重建 BM25 索引并向上聚合文档状态。片段仍处于处理中（10 分钟内）时拒绝重复触发，
+     * 超时未结束视为卡死，允许手动重试。</p>
      *
      * @param chunkId 片段主键
+     * @return 受理后的片段状态快照
      */
-    public void revectorizeChunk(Long chunkId) {
+    public ChunkVectorStatusVO revectorizeChunk(Long chunkId) {
         KnowledgeDocumentChunk chunk = getChunkWithPermission(chunkId, Role.EDITOR);
-        if (Integer.valueOf(VectorStatus.CHUNK_PROCESSING).equals(chunk.getVectorStatus())) {
+
+        // 同步置为「处理中」，避免接口返回后、异步线程启动前仍读到旧状态；
+        // 条件更新同时兼顾并发防重与卡死超时后的手动重试。
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime staleBefore = now.minusMinutes(REVECTORIZE_STALE_MINUTES);
+        LambdaUpdateWrapper<KnowledgeDocumentChunk> updateWrapper = new LambdaUpdateWrapper<>();
+        updateWrapper.eq(KnowledgeDocumentChunk::getId, chunkId)
+                .and(w -> w.isNull(KnowledgeDocumentChunk::getVectorStatus)
+                        .or().ne(KnowledgeDocumentChunk::getVectorStatus, VectorStatus.CHUNK_PROCESSING)
+                        .or().lt(KnowledgeDocumentChunk::getUpdatedAt, staleBefore))
+                .set(KnowledgeDocumentChunk::getVectorStatus, VectorStatus.CHUNK_PROCESSING)
+                .setSql("vector_error = NULL")
+                .set(KnowledgeDocumentChunk::getUpdatedAt, now);
+
+        if (knowledgeDocumentChunkMapper.update(null, updateWrapper) == 0) {
             throw new BusinessException(400, "片段正在向量化中，请稍后重试");
         }
-        self.revectorizeChunkAsync(chunkId);
+
+        chunk.setVectorStatus(VectorStatus.CHUNK_PROCESSING);
+        chunk.setVectorError(null);
+        chunk.setUpdatedAt(now);
+        try {
+            // 处理中的片段立即从向量检索结果中过滤，避免旧向量被召回
+            chunkIndexManager.markChunkVectorized(chunkId, VectorStatus.CHUNK_PROCESSING);
+            recomputeDocumentVectorStatus(chunk.getDocumentId());
+        } catch (Exception e) {
+            // 状态同步失败不应让请求 500，否则数据库已置处理中而用户拿到错误
+            log.warn("片段重新向量化: 同步刷新状态失败, chunkId={}", chunkId, e);
+        }
+
+        try {
+            triggerAfterCommit(() -> self.revectorizeChunkAsync(chunkId));
+        } catch (Exception e) {
+            log.error("片段重新向量化: 异步任务提交失败, chunkId={}", chunkId, e);
+            safeMarkChunkFailed(chunk, "向量化任务提交失败: " + e.getMessage());
+            throw new BusinessException(500, "向量化任务提交失败，请重试");
+        }
+        return toChunkVectorStatusVO(chunk);
+    }
+
+    /**
+     * <h3>查询单个片段向量化状态</h3>
+     *
+     * <p>供前端轮询使用，避免为获取状态而拉取整份片段正文列表。查看操作仅需 VIEWER 角色。</p>
+     *
+     * @param chunkId 片段主键
+     * @return 片段向量化状态快照
+     */
+    public ChunkVectorStatusVO getChunkVectorStatus(Long chunkId) {
+        KnowledgeDocumentChunk chunk = getChunkWithPermission(chunkId, Role.VIEWER);
+        return toChunkVectorStatusVO(chunk);
+    }
+
+    private ChunkVectorStatusVO toChunkVectorStatusVO(KnowledgeDocumentChunk chunk) {
+        ChunkVectorStatusVO vo = new ChunkVectorStatusVO();
+        vo.setChunkId(chunk.getId());
+        vo.setVectorStatus(chunk.getVectorStatus());
+        vo.setVectorStatusText(mapChunkVectorStatus(chunk.getVectorStatus()));
+        vo.setVectorError(chunk.getVectorError());
+        vo.setUpdatedAt(chunk.getUpdatedAt());
+        return vo;
     }
 
     /**
@@ -2290,16 +2356,24 @@ public class KnowledgeDocumentService {
         KnowledgeDocument doc = knowledgeDocumentMapper.selectById(chunk.getDocumentId());
         if (doc == null) {
             log.warn("片段向量重算: 文档不存在, chunkId={}", chunkId);
+            safeMarkChunkFailed(chunk, "所属文档不存在，无法重新向量化");
             return;
         }
 
-        // 片段进入处理中，向上聚合文档状态
-        chunk.setVectorStatus(VectorStatus.CHUNK_PROCESSING);
-        knowledgeDocumentChunkMapper.updateById(chunk);
-        chunkIndexManager.markChunkVectorized(chunkId, VectorStatus.CHUNK_PROCESSING);
-        recomputeDocumentVectorStatus(doc.getId());
-
         try {
+            // 兼容直接调用（如编辑片段后触发）：确保状态为处理中并清空历史错误
+            if (!Integer.valueOf(VectorStatus.CHUNK_PROCESSING).equals(chunk.getVectorStatus())
+                    || chunk.getVectorError() != null) {
+                updateChunkVectorState(chunkId, VectorStatus.CHUNK_PROCESSING, null);
+            }
+            try {
+                chunkIndexManager.markChunkVectorized(chunkId, VectorStatus.CHUNK_PROCESSING);
+                recomputeDocumentVectorStatus(doc.getId());
+            } catch (Exception e) {
+                // 状态同步失败不应阻断向量重算本身
+                log.warn("片段向量重算: 处理中状态同步失败, chunkId={}", chunkId, e);
+            }
+
             String text = chunk.getText() != null ? chunk.getText() : "";
             // 删除旧向量后重新写入
             jdbcTemplate.update("DELETE FROM " + vectorTableName + " WHERE metadata->>'chunk_id' = ?",
@@ -2316,18 +2390,111 @@ public class KnowledgeDocumentService {
             }
 
             chunk.setVectorStatus(VectorStatus.CHUNK_COMPLETED);
-            knowledgeDocumentChunkMapper.updateById(chunk);
+            chunk.setVectorError(null);
+            updateChunkVectorState(chunkId, VectorStatus.CHUNK_COMPLETED, null);
             chunkIndexManager.markChunkVectorized(chunkId, VectorStatus.CHUNK_COMPLETED);
             log.info("片段向量重算完成: chunkId={}", chunkId);
         } catch (Exception e) {
             log.error("片段向量重算失败: chunkId={}", chunkId, e);
-            chunk.setVectorStatus(VectorStatus.CHUNK_FAILED);
-            knowledgeDocumentChunkMapper.updateById(chunk);
-            chunkIndexManager.markChunkVectorized(chunkId, VectorStatus.CHUNK_FAILED);
-            com.hai.aiknowledgebase.common.KeywordIndex keywordIndex = chunkIndexManager.getKeywordIndex();
-            keywordIndex.remove(bm25ChunkId(doc, chunkId));
+            safeMarkChunkFailed(chunk, e.getMessage());
+            try {
+                chunkIndexManager.getKeywordIndex().remove(bm25ChunkId(doc, chunkId));
+            } catch (Exception ex) {
+                log.warn("片段向量重算失败后清理 BM25 索引异常: chunkId={}", chunkId, ex);
+            }
+        } finally {
+            try {
+                recomputeDocumentVectorStatus(doc.getId());
+            } catch (Exception e) {
+                log.warn("片段向量重算后聚合文档状态失败: documentId={}", doc.getId(), e);
+            }
         }
-        recomputeDocumentVectorStatus(doc.getId());
+    }
+
+    /**
+     * <h3>重置超时未完成的片段状态</h3>
+     *
+     * <p>处理中超过 10 分钟视为任务中断，置为失败并写入提示，
+     * 避免前端永久停留在「处理中」。由定时任务兜底调用。</p>
+     *
+     * @return 被重置的片段数量
+     */
+    public int resetStaleProcessingChunks() {
+        LocalDateTime staleBefore = LocalDateTime.now().minusMinutes(REVECTORIZE_STALE_MINUTES);
+        LambdaQueryWrapper<KnowledgeDocumentChunk> queryWrapper = new LambdaQueryWrapper<>();
+        queryWrapper.eq(KnowledgeDocumentChunk::getVectorStatus, VectorStatus.CHUNK_PROCESSING)
+                .lt(KnowledgeDocumentChunk::getUpdatedAt, staleBefore);
+        List<KnowledgeDocumentChunk> staleChunks = knowledgeDocumentChunkMapper.selectList(queryWrapper);
+        if (staleChunks == null || staleChunks.isEmpty()) {
+            return 0;
+        }
+
+        java.util.Set<Long> documentIds = new java.util.HashSet<>();
+        for (KnowledgeDocumentChunk chunk : staleChunks) {
+            chunk.setVectorStatus(VectorStatus.CHUNK_FAILED);
+            chunk.setVectorError("处理超时，请重试");
+            updateChunkVectorState(chunk.getId(), VectorStatus.CHUNK_FAILED, "处理超时，请重试");
+            chunkIndexManager.markChunkVectorized(chunk.getId(), VectorStatus.CHUNK_FAILED);
+            if (chunk.getDocumentId() != null) {
+                documentIds.add(chunk.getDocumentId());
+            }
+        }
+        for (Long documentId : documentIds) {
+            try {
+                recomputeDocumentVectorStatus(documentId);
+            } catch (Exception e) {
+                log.warn("重置超时片段后聚合文档状态失败: documentId={}", documentId, e);
+            }
+        }
+        log.warn("已重置超时未完成的片段: count={}", staleChunks.size());
+        return staleChunks.size();
+    }
+
+    /**
+     * <h3>标记片段向量化失败并记录原因</h3>
+     *
+     * <p>失败原因截断至 500 字符，仅保存异常 message，不保存堆栈。</p>
+     */
+    private void markChunkVectorFailed(KnowledgeDocumentChunk chunk, String error) {
+        chunk.setVectorStatus(VectorStatus.CHUNK_FAILED);
+        chunk.setVectorError(truncateVectorError(error));
+        updateChunkVectorState(chunk.getId(), VectorStatus.CHUNK_FAILED, chunk.getVectorError());
+        chunkIndexManager.markChunkVectorized(chunk.getId(), VectorStatus.CHUNK_FAILED);
+    }
+
+    /**
+     * 显式更新片段向量化状态；{@code error == null} 时用 SQL 置空，
+     * 避免 MyBatis-Plus 默认忽略 null 字段导致历史失败原因残留。
+     */
+    private void updateChunkVectorState(Long chunkId, Integer status, String error) {
+        LambdaUpdateWrapper<KnowledgeDocumentChunk> wrapper = new LambdaUpdateWrapper<>();
+        wrapper.eq(KnowledgeDocumentChunk::getId, chunkId)
+                .set(KnowledgeDocumentChunk::getVectorStatus, status)
+                .set(KnowledgeDocumentChunk::getUpdatedAt, LocalDateTime.now());
+        if (error == null) {
+            wrapper.setSql("vector_error = NULL");
+        } else {
+            wrapper.set(KnowledgeDocumentChunk::getVectorError, error);
+        }
+        knowledgeDocumentChunkMapper.update(null, wrapper);
+    }
+
+    /**
+     * 标记失败但吞掉二次异常，避免异步线程或请求线程因状态写入失败而中断。
+     */
+    private void safeMarkChunkFailed(KnowledgeDocumentChunk chunk, String error) {
+        try {
+            markChunkVectorFailed(chunk, error);
+        } catch (Exception e) {
+            log.error("标记片段向量化失败状态异常: chunkId={}", chunk.getId(), e);
+        }
+    }
+
+    private String truncateVectorError(String message) {
+        if (message == null || message.isBlank()) {
+            return "未知错误";
+        }
+        return message.length() > 500 ? message.substring(0, 500) : message;
     }
 
     /**

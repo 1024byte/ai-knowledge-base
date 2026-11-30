@@ -46,8 +46,6 @@ public class ChatController {
                 request.getSessionId(),
                 request.getQuestion(),
                 userId,
-                request.getTopK(),
-                request.getMinScore(),
                 request.getKbId()
         );
 
@@ -101,7 +99,7 @@ public class ChatController {
         String sessionId = request.getSessionId();
         log.info("收到流式问答请求: sessionId={}, userId={}, question={}", sessionId, userId, request.getQuestion());
 
-        return chatService.chatStream(sessionId, request.getQuestion(), userId, request.getTopK(), request.getMinScore(), request.getKbId());
+        return chatService.chatStream(sessionId, request.getQuestion(), userId, request.getKbId());
     }
 
     /**

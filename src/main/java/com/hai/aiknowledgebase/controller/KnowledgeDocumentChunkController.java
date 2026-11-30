@@ -2,6 +2,7 @@ package com.hai.aiknowledgebase.controller;
 
 import com.hai.aiknowledgebase.common.Result;
 import com.hai.aiknowledgebase.common.Role;
+import com.hai.aiknowledgebase.dto.ChunkVectorStatusVO;
 import com.hai.aiknowledgebase.dto.KnowledgeDocumentChunkMergeDTO;
 import com.hai.aiknowledgebase.dto.KnowledgeDocumentChunkSplitDTO;
 import com.hai.aiknowledgebase.dto.KnowledgeDocumentChunkToggleDTO;
@@ -10,6 +11,7 @@ import com.hai.aiknowledgebase.dto.KnowledgeDocumentChunksVO;
 import com.hai.aiknowledgebase.service.KnowledgeDocumentService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -26,7 +28,8 @@ import java.util.List;
  *   <tr><td>POST</td><td>/api/knowledge-documents/chunks/split</td><td>拆分片段</td></tr>
  *   <tr><td>PUT</td><td>/api/knowledge-documents/chunks/enabled</td><td>批量启停片段（召回过滤）</td></tr>
  *   <tr><td>DELETE</td><td>/api/knowledge-documents/chunks/{chunkId}</td><td>删除单个片段</td></tr>
- *   <tr><td>POST</td><td>/api/knowledge-documents/chunks/{chunkId}/revectorize</td><td>重新向量化单个片段</td></tr>
+ *   <tr><td>POST</td><td>/api/knowledge-documents/chunks/{chunkId}/revectorize</td><td>重新向量化单个片段（202 受理）</td></tr>
+ *   <tr><td>GET</td><td>/api/knowledge-documents/chunks/{chunkId}/status</td><td>查询片段向量化状态（前端轮询）</td></tr>
  * </table>
  */
 @Slf4j
@@ -124,13 +127,25 @@ public class KnowledgeDocumentChunkController {
     /**
      * <h3>重新向量化单个片段（手动触发）</h3>
      *
-     * <p>异步删除旧向量重新嵌入并重建 BM25 索引，向上聚合文档状态。
-     * 片段正在处理中时返回 400。</p>
+     * <p>同步把片段置为「处理中」后异步删除旧向量、重新嵌入并重建 BM25 索引，
+     * 立即返回 202 与状态快照。前端可通过 {@code GET /{chunkId}/status} 轮询完成状态。
+     * 片段仍在处理中（10 分钟内）时返回 400。</p>
      */
     @PostMapping("/{chunkId}/revectorize")
-    public Result<Void> revectorizeChunk(@PathVariable Long chunkId) {
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public Result<ChunkVectorStatusVO> revectorizeChunk(@PathVariable Long chunkId) {
         log.info("重新向量化片段: chunkId={}", chunkId);
-        knowledgeDocumentService.revectorizeChunk(chunkId);
-        return Result.success();
+        return Result.success(knowledgeDocumentService.revectorizeChunk(chunkId));
+    }
+
+    /**
+     * <h3>查询单个片段向量化状态</h3>
+     *
+     * <p>供前端轮询「重新向量化」进度使用，返回轻量状态快照。
+     * 查看操作仅需 VIEWER 角色。</p>
+     */
+    @GetMapping("/{chunkId}/status")
+    public Result<ChunkVectorStatusVO> getChunkVectorStatus(@PathVariable Long chunkId) {
+        return Result.success(knowledgeDocumentService.getChunkVectorStatus(chunkId));
     }
 }

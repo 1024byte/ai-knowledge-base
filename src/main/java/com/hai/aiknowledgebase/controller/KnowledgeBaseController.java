@@ -48,10 +48,7 @@ public class KnowledgeBaseController {
      *   "description": "Java相关的技术文档知识库",
      *   "chunkLength": 800,
      *   "overlapLength": 80,
-     *   "splitStrategy": "RECURSIVE",
-     *   "embeddingModel": "text-embedding-3-small",
-     *   "retrievalTopK": 5,
-     *   "similarityThreshold": 0.7
+     *   "splitStrategy": "RECURSIVE"
      * }
      * }</pre>
      *
@@ -75,7 +72,7 @@ public class KnowledgeBaseController {
      * PUT /api/knowledge-bases/1
      * {
      *   "name": "Java技术文档v2",
-     *   "similarityThreshold": 0.8
+     *   "chunkLength": 600
      * }
      * }</pre>
      *

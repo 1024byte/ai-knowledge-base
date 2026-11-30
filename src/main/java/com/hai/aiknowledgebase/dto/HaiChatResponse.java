@@ -17,4 +17,6 @@ public class HaiChatResponse {
     private String messageId;
     private List<String> sources;
     private long processingTimeMs;
+    /** 命中知识片段（带引用编号与预览链接），供前端直接渲染引用来源，无需二次请求 */
+    private List<SourceSegment> sourceSegments;
 }

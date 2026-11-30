@@ -1,6 +1,7 @@
 package com.hai.aiknowledgebase.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.hai.aiknowledgebase.common.Role;
 import com.hai.aiknowledgebase.common.SplitStrategy;
 import com.hai.aiknowledgebase.dto.ChunkingParams;
@@ -71,9 +72,6 @@ public class KnowledgeBaseService {
      * <table>
      *   <tr><th>参数</th><th>未传时的默认值</th></tr>
      *   <tr><td>splitStrategy</td><td>AUTO</td></tr>
-     *   <tr><td>embeddingModel</td><td>text-embedding-3-small</td></tr>
-     *   <tr><td>retrievalTopK</td><td>5</td></tr>
-     *   <tr><td>similarityThreshold</td><td>0.7</td></tr>
      *   <tr><td>status</td><td>1（启用）</td></tr>
      * </table>
      *
@@ -90,11 +88,20 @@ public class KnowledgeBaseService {
             throw new BusinessException(401, "未登录");
         }
 
+        boolean inheritChunking = Boolean.TRUE.equals(request.getInheritChunking())
+                || (request.getChunkLength() == null && request.getOverlapLength() == null);
+        if (!inheritChunking) {
+            if (request.getChunkLength() == null || request.getOverlapLength() == null) {
+                throw new BusinessException(400, "未选择继承全局时，切片长度与重叠长度不能为空");
+            }
+            validateChunkingParams(request.getChunkLength(), request.getOverlapLength());
+        }
+
         KnowledgeBase kb = new KnowledgeBase();
         kb.setName(request.getName());
         kb.setDescription(request.getDescription());
-        kb.setChunkLength(request.getChunkLength());
-        kb.setOverlapLength(request.getOverlapLength());
+        kb.setChunkLength(inheritChunking ? null : request.getChunkLength());
+        kb.setOverlapLength(inheritChunking ? null : request.getOverlapLength());
         kb.setStatus(1);
         kb.setCreatedBy(userId);
         kb.setUpdatedAt(LocalDateTime.now());
@@ -112,9 +119,6 @@ public class KnowledgeBaseService {
         String splitStrategy = request.getSplitStrategy() != null ? request.getSplitStrategy() : SplitStrategy.AUTO.name();
         validateSplitStrategy(splitStrategy);
         config.setSplitStrategy(splitStrategy);
-        config.setEmbeddingModel(request.getEmbeddingModel() != null ? request.getEmbeddingModel() : "text-embedding-3-small");
-        config.setRetrievalTopK(request.getRetrievalTopK() != null ? request.getRetrievalTopK() : 5);
-        config.setSimilarityThreshold(request.getSimilarityThreshold() != null ? request.getSimilarityThreshold() : 0.7);
         config.setUpdatedAt(LocalDateTime.now());
         config.setCreatedAt(LocalDateTime.now());
         knowledgeBaseConfigMapper.insert(config);
@@ -156,8 +160,26 @@ public class KnowledgeBaseService {
 
         if (request.getName() != null) kb.setName(request.getName());
         if (request.getDescription() != null) kb.setDescription(request.getDescription());
-        if (request.getChunkLength() != null) kb.setChunkLength(request.getChunkLength());
-        if (request.getOverlapLength() != null) kb.setOverlapLength(request.getOverlapLength());
+
+        boolean inheritChunking = Boolean.TRUE.equals(request.getInheritChunking());
+        if (inheritChunking) {
+            // updateById 会忽略 null，需用 UpdateWrapper 显式置空
+            LambdaUpdateWrapper<KnowledgeBase> chunkWrapper = new LambdaUpdateWrapper<>();
+            chunkWrapper.eq(KnowledgeBase::getId, id)
+                    .set(KnowledgeBase::getChunkLength, null)
+                    .set(KnowledgeBase::getOverlapLength, null);
+            knowledgeBaseMapper.update(null, chunkWrapper);
+            kb.setChunkLength(null);
+            kb.setOverlapLength(null);
+        } else if (request.getChunkLength() != null || request.getOverlapLength() != null) {
+            Integer effectiveChunkLength = request.getChunkLength() != null
+                    ? request.getChunkLength() : kb.getChunkLength();
+            Integer effectiveOverlapLength = request.getOverlapLength() != null
+                    ? request.getOverlapLength() : kb.getOverlapLength();
+            validateChunkingParams(effectiveChunkLength, effectiveOverlapLength);
+            if (request.getChunkLength() != null) kb.setChunkLength(request.getChunkLength());
+            if (request.getOverlapLength() != null) kb.setOverlapLength(request.getOverlapLength());
+        }
 
         try {
             knowledgeBaseMapper.updateById(kb);
@@ -172,9 +194,6 @@ public class KnowledgeBaseService {
                 validateSplitStrategy(request.getSplitStrategy());
                 config.setSplitStrategy(request.getSplitStrategy());
             }
-            if (request.getEmbeddingModel() != null) config.setEmbeddingModel(request.getEmbeddingModel());
-            if (request.getRetrievalTopK() != null) config.setRetrievalTopK(request.getRetrievalTopK());
-            if (request.getSimilarityThreshold() != null) config.setSimilarityThreshold(request.getSimilarityThreshold());
             knowledgeBaseConfigMapper.updateById(config);
         }
 
@@ -244,6 +263,27 @@ public class KnowledgeBaseService {
     }
 
     /**
+     * <h3>校验知识库级切片参数</h3>
+     *
+     * <p>仅校验显式设置的值；null 表示继承全局，跳过对应校验。</p>
+     *
+     * @param chunkLength   切片长度（可空）
+     * @param overlapLength 重叠长度（可空）
+     * @throws BusinessException 超出范围或重叠不小于切片长度时抛出
+     */
+    private void validateChunkingParams(Integer chunkLength, Integer overlapLength) {
+        if (chunkLength != null && (chunkLength < 100 || chunkLength > 2000)) {
+            throw new BusinessException(400, "切片长度需在 100 ~ 2000 之间");
+        }
+        if (overlapLength != null && (overlapLength < 0 || overlapLength > 500)) {
+            throw new BusinessException(400, "重叠长度需在 0 ~ 500 之间");
+        }
+        if (chunkLength != null && overlapLength != null && overlapLength >= chunkLength) {
+            throw new BusinessException(400, "重叠长度必须小于切片长度");
+        }
+    }
+
+    /**
      * <h3>根据 ID 获取知识库详情</h3>
      *
      * <p>合并 {@code knowledge_base} 与 {@code knowledge_base_config} 两张表的数据。</p>
@@ -273,9 +313,6 @@ public class KnowledgeBaseService {
 
         if (config != null) {
             vo.setSplitStrategy(config.getSplitStrategy());
-            vo.setEmbeddingModel(config.getEmbeddingModel());
-            vo.setRetrievalTopK(config.getRetrievalTopK());
-            vo.setSimilarityThreshold(config.getSimilarityThreshold());
         }
 
         return vo;
@@ -315,9 +352,6 @@ public class KnowledgeBaseService {
 
             if (config != null) {
                 vo.setSplitStrategy(config.getSplitStrategy());
-                vo.setEmbeddingModel(config.getEmbeddingModel());
-                vo.setRetrievalTopK(config.getRetrievalTopK());
-                vo.setSimilarityThreshold(config.getSimilarityThreshold());
             }
 
             return vo;

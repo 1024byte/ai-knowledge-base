@@ -1,7 +1,6 @@
 package com.hai.aiknowledgebase.dto;
 
 import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.NotNull;
 import lombok.Data;
 
 /**
@@ -9,11 +8,11 @@ import lombok.Data;
  *
  * <p>合并知识库基本信息与高级配置参数，一次请求完成两张表的写入。</p>
  *
- * <h3>必填字段</h3>
+ * <h3>切片参数</h3>
  * <ul>
- *   <li>{@code name}：知识库名称</li>
- *   <li>{@code chunkLength}：切片长度</li>
- *   <li>{@code overlapLength}：重叠长度</li>
+ *   <li>{@code inheritChunking=true}：切片长度/重叠长度使用参数管理中的全局值，
+ *       此时 {@code chunkLength}、{@code overlapLength} 会被忽略并置空；</li>
+ *   <li>{@code inheritChunking=false/null}：按显式值保存，创建时两个字段都必填。</li>
  * </ul>
  */
 @Data
@@ -24,21 +23,15 @@ public class KnowledgeBaseRequest {
 
     private String description;
 
-    @NotNull(message = "切片长度不能为空")
+    /** 切片长度（token）；inheritChunking=true 时忽略，NULL 表示继承全局 */
     private Integer chunkLength;
 
-    @NotNull(message = "重叠长度不能为空")
+    /** 重叠长度（token）；inheritChunking=true 时忽略，NULL 表示继承全局 */
     private Integer overlapLength;
+
+    /** 是否使用参数管理全局切片参数（true=清空知识库级配置，改为继承） */
+    private Boolean inheritChunking;
 
     /** 切片策略（AUTO/RECURSIVE/SENTENCE/PARAGRAPH/LINE），默认 AUTO */
     private String splitStrategy;
-
-    /** 向量模型，默认 text-embedding-3-small */
-    private String embeddingModel;
-
-    /** 检索返回数量，默认 5 */
-    private Integer retrievalTopK;
-
-    /** 相似度阈值（0.0~1.0），默认 0.7 */
-    private Double similarityThreshold;
 }

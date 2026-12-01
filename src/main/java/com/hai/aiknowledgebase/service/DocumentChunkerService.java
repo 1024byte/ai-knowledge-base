@@ -3,7 +3,6 @@ package com.hai.aiknowledgebase.service;
 import com.hai.aiknowledgebase.common.CustomDocument;
 import com.hai.aiknowledgebase.common.FileUtils;
 import com.hai.aiknowledgebase.common.SplitStrategy;
-import com.hai.aiknowledgebase.config.ThresholdsConfig;
 import com.hai.aiknowledgebase.dto.ChunkPreviewVO;
 import com.hai.aiknowledgebase.exception.BusinessException;
 import dev.langchain4j.data.document.Document;
@@ -11,7 +10,6 @@ import dev.langchain4j.data.document.DocumentSplitter;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.model.TokenCountEstimator;
-import dev.langchain4j.model.embedding.EmbeddingModel;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
@@ -23,7 +21,7 @@ import java.util.Map;
  * 基于 Markdown 标题层级和段落边界的递归文档切片服务。
  * <p>
  * 实现 LangChain4j 的 {@link DocumentSplitter} 接口，可直接替换原有 splitter。
- * 支持语义动态切分（利用 Embedding 模型检测话题转折点）。
+ * 切片长度与重叠长度由参数管理（chunk.maxTokens / chunk.overlapTokens）控制。
  */
 @Slf4j
 @Service
@@ -34,14 +32,10 @@ public class DocumentChunkerService implements DocumentSplitter {
     private static final int FALLBACK_MAX_TOKENS = 800;
     private static final int FALLBACK_OVERLAP_TOKENS = 160;
 
-    private final ThresholdsConfig thresholdsConfig;
     private final ParamValueProvider paramValueProvider;
 
     // 复用估算器实例（无状态，可共享）
     private final TokenCountEstimator  tokenCountEstimator;
-
-    // Embedding 模型（本地运行，免费，无需 API Key）
-    private final EmbeddingModel embeddingModel;
 
     private final DocumentRouter documentRouter;
 
@@ -50,16 +44,12 @@ public class DocumentChunkerService implements DocumentSplitter {
 
     // 构造器注入（Spring 4.3+ 自动注入，无需 @Autowired）
     public DocumentChunkerService(TokenCountEstimator tokenEstimator,
-                                  EmbeddingModel embeddingModel,
                                   DocumentRouter documentRouter,
                                   GenericDocumentChunker genericDocumentChunker,
-                                  ThresholdsConfig thresholdsConfig,
                                   ParamValueProvider paramValueProvider) {
         this.tokenCountEstimator = tokenEstimator;
-        this.embeddingModel = embeddingModel;
         this.documentRouter = documentRouter;
         this.genericDocumentChunker = genericDocumentChunker;
-        this.thresholdsConfig = thresholdsConfig;
         this.paramValueProvider = paramValueProvider;
     }
 
@@ -224,9 +214,7 @@ public class DocumentChunkerService implements DocumentSplitter {
                 plan.minTokens(),
                 plan.maxTokens(),
                 plan.overlapTokens(),
-                tokenCountEstimator,
-                embeddingModel,
-                thresholdsConfig.getChunking().getSemantic()
+                tokenCountEstimator
         );
     }
 

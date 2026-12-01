@@ -46,7 +46,7 @@ public class KnowledgeDocumentController {
      * <h3>上传知识库文件</h3>
      *
      * <p>支持的文件格式：pdf / doc / docx / txt / md / html / htm / markdown</p>
-     * <p>最大文件大小：50MB（可通过 {@code knowledge.upload.max-size-mb} 配置）</p>
+     * <p>最大文件大小：20MB（可通过 {@code document.upload.max-size-mb} 配置）</p>
      *
      * <h4>请求格式</h4>
      * <p>{@code multipart/form-data}</p>

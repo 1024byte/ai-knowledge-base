@@ -45,13 +45,6 @@ thresholds:
     vector-min-score: 0.7         # 向量检索最低余弦相似度阈值（0.0~1.0），低于此值视为无关
   reranker:
     min-score: -4.5               # [-10, 10] Rerank 最低分数阈值（Cross-Encoder 输出），低于此分不送入 LLM
-  chunking:
-    semantic: 0.6                 # 语义切分默认阈值（句子与累积向量相似度低于此值时触发切分）
-    technical: 0.7                # 技术文档语义切分阈值
-    legal: 0.75                   # 法律文档语义切分阈值
-    table-heavy: 0.7              # 表格密集文档语义切分阈值
-    general: 0.7                  # 通用文档语义切分阈值
-    exam-paper: 0.7               # 试卷文档语义切分阈值
   query-rewrite:
     fidelity: 0.75                # 改写保真度阈值（cosine similarity），低于此值丢弃改写结果
     l1-confidence: 0.85           # L1 规则改写置信度阈值
@@ -65,25 +58,26 @@ thresholds:
 #     支持热更；知识库未单独配置 chunkLength/overlapLength 时取此处全局默认。
 document:
   parser:
-    max-output-size-mb: 200      # Python 进程输出上限，超过则终止解析
+    max-output-size-mb: 30       # Python 进程输出上限，超过则终止解析（防堆内存溢出）
   upload:
-    max-size-mb: 200             # 上传文件大小上限，超过则拒绝
+    max-size-mb: 20              # 上传文件大小上限，需与 document.chunk.max-file-size-mb 对齐
+  chunk:
+    max-file-size-mb: 20         # 切片阶段读取解析结果的单文件上限，防止大文件 OOM
 
 langchain4j:
   tokenizer:
     model-name: gpt-4o-mini   # 或者 gpt-4o, gpt-3.5-turbo 等
 
-# 查询改写配置
+# 本地查询改写（Ollama）：yml bootstrap 兜底模型 + 启动预热
+# 注：运行时的开关/超时/保真度已由参数管理 queryRewrite.* 控制（支持热更），不在此重复配置。
 query-rewrite:
-  enabled: false
   local-llm:
-    enabled: true                          # 本地 LLM 改写开关
+    enabled: true                          # 启动期开关：false 则不创建兜底模型与预热任务
     base-url: http://localhost:11434       # Ollama 服务地址
-    model-name: qwen2.5:3b                # 模型名称
+    model-name: qwen2.5:3b                 # 模型名称
     temperature: 0.1                       # 改写需要确定性，越低越好
     max-tokens: 128                        # 改写结果不需要长文本
-    timeout-ms: 2000                        # 严格超时（ms）
-    rewrite-timeout-ms: 3000               # 改写超时时间（毫秒）
+    timeout-ms: 2000                       # 单次调用超时（ms）
 
 
 
@@ -121,11 +115,6 @@ model:
     reload-ms: 30000                 # 配置快照刷新间隔（毫秒）；保存/激活时也会立即刷新
   secret-key: ${MODEL_CONFIG_SECRET:MY/nnr1WBceKh6QlyoQeYntHd89etXHuRtyAaQuc4uM=} # AES-GCM 主密钥，用于加密存储 API Key；留空则只能用环境变量引用
 
-# Chat Prompt Token 预算控制
-chat:
-  prompt:
-    max-context-tokens: 5000         # 检索上下文最大 token 数，超出按片段截断（复杂推理需更多上下文）
-    max-history-tokens: 3000         # 历史对话最大 token 数，超出从最早的消息开始丢弃
-    max-assistant-history-chars: 300  # 历史中 assistant 消息截断字符数（用于 LLM 输入和改写）
-  retrieval:
-    top-k: 15
+# 注：Chat Prompt Token 预算（上下文/历史/回答截断）与检索 topK 已迁移至参数管理
+#     （param_config.sql → chat.* / retrieval.topK），支持热更，此处不再保留；
+#     代码内 @Value 默认值仅作参数表缺失时的兜底。

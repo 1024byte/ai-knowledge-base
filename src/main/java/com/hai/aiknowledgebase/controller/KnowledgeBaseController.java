@@ -3,6 +3,7 @@ package com.hai.aiknowledgebase.controller;
 import com.hai.aiknowledgebase.common.Result;
 import com.hai.aiknowledgebase.dto.ChunkPreviewRequest;
 import com.hai.aiknowledgebase.dto.ChunkPreviewVO;
+import com.hai.aiknowledgebase.dto.KnowledgeBaseOptionVO;
 import com.hai.aiknowledgebase.dto.KnowledgeBaseRequest;
 import com.hai.aiknowledgebase.dto.KnowledgeBaseVO;
 import com.hai.aiknowledgebase.exception.BusinessException;
@@ -26,6 +27,7 @@ import java.util.Map;
  *   <tr><td>PUT</td><td>/api/knowledge-bases/{id}</td><td>更新知识库</td></tr>
  *   <tr><td>GET</td><td>/api/knowledge-bases/{id}</td><td>获取知识库详情</td></tr>
  *   <tr><td>GET</td><td>/api/knowledge-bases</td><td>获取知识库列表</td></tr>
+ *   <tr><td>GET</td><td>/api/knowledge-bases/visible</td><td>获取问答可选知识库（可见且启用）</td></tr>
  *   <tr><td>DELETE</td><td>/api/knowledge-bases/{id}</td><td>删除知识库</td></tr>
  *   <tr><td>PATCH</td><td>/api/knowledge-bases/{id}/status</td><td>启用/禁用知识库</td></tr>
  * </table>
@@ -158,6 +160,24 @@ public class KnowledgeBaseController {
         log.info("获取知识库列表");
         List<KnowledgeBaseVO> list = knowledgeBaseService.listAll();
         return Result.success(list);
+    }
+
+    /**
+     * <h3>获取可用于问答范围选择的知识库</h3>
+     *
+     * <p>仅返回当前用户有权限访问且已启用的知识库，供智能问答的范围筛选使用。</p>
+     *
+     * <h4>请求示例</h4>
+     * <pre>{@code
+     * GET /api/knowledge-bases/visible
+     * }</pre>
+     *
+     * @return 知识库选项列表（仅 id 与名称）
+     */
+    @GetMapping("/visible")
+    public Result<List<KnowledgeBaseOptionVO>> listVisible() {
+        log.info("获取问答可选知识库列表");
+        return Result.success(knowledgeBaseService.listSelectable());
     }
 
     /**

@@ -87,16 +87,16 @@ public class ChatService {
     /** Token 消耗计量（系统看板数据源） */
     private final TokenUsageRecorder tokenUsageRecorder;
 
-    @Value("${chat.prompt.max-context-tokens:3000}")
+    @Value("${chat.prompt.max-context-tokens:2500}")
     private int maxContextTokens;
 
-    @Value("${chat.prompt.max-history-tokens:1500}")
+    @Value("${chat.prompt.max-history-tokens:1000}")
     private int maxHistoryTokens;
 
-    @Value("${chat.prompt.max-assistant-history-chars:100}")
+    @Value("${chat.prompt.max-assistant-history-chars:150}")
     private int maxAssistantHistoryChars;
 
-    @Value("${chat.retrieval.top-k:15}")
+    @Value("${chat.retrieval.top-k:8}")
     private int topK;
 
     /**
@@ -123,6 +123,20 @@ public class ChatService {
             - 涉及多模块对比时，按模块分别列出
             - 涉及推理分析时，先列原文事实，再列基于原文的推理（标注"基于原文推理"）
             - 当资料信息不足以完整回答时，明确说明"以下仅基于文档已有信息"
+
+            ## 排版格式（必须严格遵守 Markdown 语法）
+            1. 列表项必须写成「- 内容」，短横线后必须有一个空格；列表块前后各留一个空行
+            2. 命令、代码、配置、日志必须使用三反引号代码块包裹并标注语言（如 bash、json、java），不得写成普通行内文字
+            3. 段落之间用空行分隔，不要用连续换行或空格拼接内容
+            4. 不要输出 HTML 标签，不要用全角符号代替 Markdown 标记
+
+            示例：
+            - 适用场景：说明文字 [1]
+            - 命令一：`git show`
+
+            ```bash
+            git log -n1 -p
+            ```
 
             ## 特殊情况处理
             - 资料中完全没有相关信息 → 回复"根据提供的文档，没有找到相关信息"
@@ -263,6 +277,9 @@ public class ChatService {
         Set<Long> kbIds = resolveSearchScope(userId, kbId);
         // 检索参数统一由服务端参数管理控制（retrieval.topK / retrieval.vectorMinScore），不暴露给前端
         int effectiveTopK = paramValueProvider.getInt("retrieval.topK", this.topK);
+        // Prompt Token 预算同样由参数管理动态下发，未配置时回退 yml
+        int contextBudget = paramValueProvider.getInt("chat.maxContextTokens", maxContextTokens);
+        int historyBudget = paramValueProvider.getInt("chat.maxHistoryTokens", maxHistoryTokens);
 
         // 步骤0：查询改写（含指代消解，使用对话历史）
         // 0.1 获取当前会话的 ChatMemory，提取最近 2 轮对话历史
@@ -309,11 +326,11 @@ public class ChatService {
         Map<TextSegment, Double> scoreMap = buildScoreMap(rankedResults);
 
         // 步骤2：构建上下文（Token 预算制：按片段顺序填入，超出预算截断或丢弃）
-        ContextBuildResult contextResult = buildContextWithinBudget(segments, maxContextTokens);
+        ContextBuildResult contextResult = buildContextWithinBudget(segments, contextBudget);
         String context = contextResult.context();
         log.info("上下文构建: {}/{} 个片段使用, {}/{} token 预算",
                 contextResult.usedSegments(), segments.size(),
-                contextResult.usedTokens(), maxContextTokens);
+                contextResult.usedTokens(), contextBudget);
 
         // 生成本轮消息 ID，缓存全量命中片段（带引用编号，与 context 中 [n] 一一对应）供前端查询
         String messageId = UUID.randomUUID().toString();
@@ -325,7 +342,7 @@ public class ChatService {
 
         // 步骤4：构建完整消息列表（System提示词 + Token 预算内历史消息 + 当前用户Prompt）
         List<ChatMessage> historyMessages = truncateHistoryByTokenBudget(
-                chatMemory.messages(), maxHistoryTokens);
+                chatMemory.messages(), historyBudget);
         List<ChatMessage> allMessages = new ArrayList<>();
         allMessages.add(SystemMessage.from(SYSTEM_PROMPT));
         allMessages.addAll(historyMessages);
@@ -333,7 +350,7 @@ public class ChatService {
 
         int totalTokens = estimateMessagesTokenCount(allMessages);
         log.info("LLM 输入: 历史消息={}, 上下文={}/{}, 总估算 token={}",
-                historyMessages.size(), contextResult.usedTokens(), maxContextTokens, totalTokens);
+                historyMessages.size(), contextResult.usedTokens(), contextBudget, totalTokens);
         // 步骤5：调用 LLM 生成回答
         String answer = callLLM(allMessages, sessionId, userId, kbId);
 
@@ -382,6 +399,9 @@ public class ChatService {
         Set<Long> kbIds = resolveSearchScope(userId, kbId);
         // 检索参数统一由服务端参数管理控制（retrieval.topK / retrieval.vectorMinScore），不暴露给前端
         int effectiveTopK = paramValueProvider.getInt("retrieval.topK", this.topK);
+        // Prompt Token 预算同样由参数管理动态下发，未配置时回退 yml
+        int contextBudget = paramValueProvider.getInt("chat.maxContextTokens", maxContextTokens);
+        int historyBudget = paramValueProvider.getInt("chat.maxHistoryTokens", maxHistoryTokens);
 
         chatTaskExecutor.execute(() -> {
             try {
@@ -424,11 +444,11 @@ public class ChatService {
                 // 片段引用 → 检索分数映射（用于 SourceSegment.score，score 不在 metadata 中）
                 final Map<TextSegment, Double> scoreMap = buildScoreMap(rankedResults);
 
-                ContextBuildResult contextResult = buildContextWithinBudget(segments, maxContextTokens);
+                ContextBuildResult contextResult = buildContextWithinBudget(segments, contextBudget);
                 String context = contextResult.context();
                 log.info("上下文构建(stream): {}/{} 个片段使用, {}/{} token 预算",
                         contextResult.usedSegments(), segments.size(),
-                        contextResult.usedTokens(), maxContextTokens);
+                        contextResult.usedTokens(), contextBudget);
 
                 // 缓存全量命中片段（带引用编号，与 context 中 [n] 一一对应），供前端查询；
                 // LLM 生成完成后按回答中实际引用的编号过滤并覆盖此缓存（方案D）
@@ -438,7 +458,7 @@ public class ChatService {
                 String userPrompt = buildPrompt(context, question);
 
                 List<ChatMessage> historyMessages = truncateHistoryByTokenBudget(
-                        chatMemory.messages(), maxHistoryTokens);
+                        chatMemory.messages(), historyBudget);
                 List<ChatMessage> allMessages = new ArrayList<>();
                 allMessages.add(SystemMessage.from(SYSTEM_PROMPT));
                 allMessages.addAll(historyMessages);
@@ -446,7 +466,7 @@ public class ChatService {
 
                 int totalTokens = estimateMessagesTokenCount(allMessages);
                 log.info("LLM 流式输入: 历史消息={}, 上下文={}/{}, 总估算 token={}",
-                        historyMessages.size(), contextResult.usedTokens(), maxContextTokens, totalTokens);
+                        historyMessages.size(), contextResult.usedTokens(), contextBudget, totalTokens);
 
                 // ===== 发送 start 事件（携带 messageId 供前端查询来源片段） =====
                 emitter.send(SseEmitter.event()
@@ -467,9 +487,11 @@ public class ChatService {
 //                        log.info("SSE token -> {}", token);
                         fullAnswer.append(token);
                         try {
+                            // token 以 JSON 包装后推送：SSE 的 data 行会剥离开头的空格、
+                            // 且裸换行会破坏事件分帧，直接发原文会导致空格/换行丢失
                             emitter.send(SseEmitter.event()
                                     .name("token")
-                                    .data(token));
+                                    .data(Json.toJson(Map.of("t", token))));
                         } catch (IOException e) {
                             log.warn("SSE 推送 token 失败, 客户端可能已断开: sessionId={}", sessionId);
                             throw new RuntimeException("SSE send failed", e);
@@ -941,10 +963,14 @@ public class ChatService {
                             ? ((java.sql.Timestamp) lastActive).toLocalDateTime()
                             : null;
 
+                    Object kbIdObj = row.get("kb_id");
+                    Long kbId = kbIdObj != null ? ((Number) kbIdObj).longValue() : null;
+
                     return new ChatSessionDTO(
                             sessionId,
                             (preview != null && !preview.isBlank()) ? preview : "空会话",
-                            lastActiveTime
+                            lastActiveTime,
+                            kbId
                     );
                 })
                 .collect(Collectors.toList());
@@ -1500,13 +1526,15 @@ public class ChatService {
 
         List<ChatMessage> result = new ArrayList<>();
         int usedTokens = 0;
+        // 历史回答截断字符数支持参数管理动态调节，未配置时回退 yml
+        int assistantCharLimit = paramValueProvider.getInt("chat.maxAssistantHistoryChars", maxAssistantHistoryChars);
 
         for (int i = messages.size() - 1; i >= 0; i--) {
             ChatMessage msg = messages.get(i);
             String content = extractMessageText(msg);
 
-            if (msg instanceof AiMessage && content != null && content.length() > maxAssistantHistoryChars) {
-                content = content.substring(0, maxAssistantHistoryChars);
+            if (msg instanceof AiMessage && content != null && content.length() > assistantCharLimit) {
+                content = content.substring(0, assistantCharLimit);
                 msg = AiMessage.from(content);
             }
 

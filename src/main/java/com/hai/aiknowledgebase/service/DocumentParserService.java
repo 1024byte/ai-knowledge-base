@@ -71,8 +71,8 @@ public class DocumentParserService {
     @Value("${mineru.scripts.pdf}")
     private String pdfScriptPath;
 
-    /** Python 进程输出最大字节数（默认 500MB），超过此限制视为异常并拒绝 */
-    @Value("${document.parser.max-output-size-mb:500}")
+    /** Python 进程输出最大字节数（默认 30MB），超过此限制视为异常并拒绝 */
+    @Value("${document.parser.max-output-size-mb:30}")
     private int maxOutputSizeMb;
 
     /** Python 进程超时时间（分钟），默认 10 分钟 */

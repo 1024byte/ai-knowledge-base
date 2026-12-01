@@ -19,6 +19,9 @@ import static com.hai.aiknowledgebase.queryrewrite.LocalLLMRewriter.REWRITE_SYST
  *
  * <p>用于查询改写，替代 L1 规则引擎 + L2 NLP 改写。</p>
  *
+ * <p>该 Bean 作为 yml bootstrap 兜底：仅当模型配置中心未配置 REWRITE 档案、
+ * 或按档案构建客户端失败时被 {@code ChatModelProvider} 使用；正常情况以模型配置中心为准。</p>
+ *
  * <p>启用条件：{@code query-rewrite.local-llm.enabled=true}</p>
  */
 @Slf4j

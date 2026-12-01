@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.hai.aiknowledgebase.common.Role;
 import com.hai.aiknowledgebase.common.SplitStrategy;
 import com.hai.aiknowledgebase.dto.ChunkingParams;
+import com.hai.aiknowledgebase.dto.KnowledgeBaseOptionVO;
 import com.hai.aiknowledgebase.dto.KnowledgeBaseRequest;
 import com.hai.aiknowledgebase.dto.KnowledgeBaseVO;
 import com.hai.aiknowledgebase.entity.ChatHistory;
@@ -356,6 +357,31 @@ public class KnowledgeBaseService {
 
             return vo;
         }).collect(Collectors.toList());
+    }
+
+    /**
+     * <h3>获取可用于问答范围选择的知识库</h3>
+     *
+     * <p>仅返回当前用户有权限访问且状态为启用（status=1）的知识库，
+     * 供智能问答的范围筛选下拉使用，避免暴露无权访问或已停用的知识库。</p>
+     *
+     * @return 知识库选项列表（按更新时间降序）
+     */
+    public List<KnowledgeBaseOptionVO> listSelectable() {
+        Long userId = SecurityUtils.getCurrentUserId();
+        List<Long> visibleKbIds = kbPermissionService.getVisibleKbIds(userId);
+        if (visibleKbIds.isEmpty()) {
+            return List.of();
+        }
+
+        LambdaQueryWrapper<KnowledgeBase> wrapper = new LambdaQueryWrapper<>();
+        wrapper.in(KnowledgeBase::getId, visibleKbIds)
+                .eq(KnowledgeBase::getStatus, 1)
+                .orderByDesc(KnowledgeBase::getUpdatedAt);
+
+        return knowledgeBaseMapper.selectList(wrapper).stream()
+                .map(kb -> new KnowledgeBaseOptionVO(kb.getId(), kb.getName()))
+                .collect(Collectors.toList());
     }
 
     // ======================== 删除 ========================

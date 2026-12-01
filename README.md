@@ -298,7 +298,7 @@ ai-knowledge-base/
 | `chunk.minTokens`（参数管理） | 400 | 最小切片大小（原 `document.chunk.min-tokens`，已迁移至参数管理，支持热更） |
 | `chunk.maxTokens`（参数管理） | 800 | 最大切片大小（原 `document.chunk.max-tokens`，已迁移至参数管理，支持热更） |
 | `chunk.overlapTokens`（参数管理） | 160 | 切片重叠 token 数（原 `document.chunk.overlap-tokens`，已迁移至参数管理，支持热更） |
-| `document.upload.max-size-mb` | 200 | 上传文件大小上限 |
+| `document.upload.max-size-mb` | 20 | 上传文件大小上限（与切片门禁 `document.chunk.max-file-size-mb` 对齐） |
 | `retrieval.hybridEnabled`（参数管理） | true | 混合检索开关（原 `hybrid-search.enabled`，已迁移至参数管理，支持热更） |
 | `retrieval.rrfK`（参数管理） | 60 | RRF 融合常数（原 `hybrid-search.rrf.k`，已迁移至参数管理，支持热更） |
 | `query-rewrite.enabled` | true | 查询改写开关 |

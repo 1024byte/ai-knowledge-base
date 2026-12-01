@@ -54,16 +54,14 @@ class MarkdownDocumentChunkerTest {
     }
 
     /**
-     * 创建切片器实例，embeddingModel=null 表示关闭语义切分，走纯 token 降级路径。
+     * 创建切片器实例（切片长度与重叠长度由参数决定）。
      */
     private MarkdownDocumentChunker createChunker(int minTokens, int maxTokens, int overlapTokens) {
         return new MarkdownDocumentChunker(
                 minTokens,
                 maxTokens,
                 overlapTokens,
-                tokenEstimator,
-                null,
-                0.7
+                tokenEstimator
         );
     }
 

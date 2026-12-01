@@ -100,8 +100,8 @@ public class KnowledgeDocumentService {
     @Value("${file.upload.root:./uploads}")
     private String uploadRootPath;
 
-    /** 文件上传大小上限（MB），默认 50MB */
-    @Value("${knowledge.upload.max-size-mb:50}")
+    /** 文件上传大小上限（MB），默认 20MB，需与 document.chunk.max-file-size-mb 对齐 */
+    @Value("${document.upload.max-size-mb:20}")
     private long maxUploadSizeMb;
 
     /** 文档解析输出目录，默认 "./parse" */

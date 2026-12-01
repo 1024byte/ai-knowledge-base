@@ -1,7 +1,6 @@
 package com.hai.aiknowledgebase.service;
 
 import dev.langchain4j.model.TokenCountEstimator;
-import dev.langchain4j.model.embedding.EmbeddingModel;
 import lombok.extern.slf4j.Slf4j;
 
 import com.hai.aiknowledgebase.common.TextTokenUtils;
@@ -19,7 +18,7 @@ import java.util.regex.Pattern;
  * <ol>
  *   <li><b>层级感知</b>：解析 Markdown 标题（H1-H6），构建 Section 树，保留文档结构</li>
  *   <li><b>内容块识别</b>：区分代码块、表格、普通段落，代码块和表格不可拆分</li>
- *   <li><b>语义切分</b>：基于句子向量余弦相似度，在语义转折处自然切分</li>
+ *   <li><b>超长段落切分</b>：超长段落按句子边界聚合，统一受 token 上限约束</li>
  *   <li><b>Token 约束</b>：每个 Chunk 的 token 数控制在 [minTokens, maxTokens] 区间</li>
  *   <li><b>重叠策略</b>：相邻 Chunk 之间按固定 overlapTokens 添加尾部重叠，防止边界信息丢失</li>
  *   <li><b>上下文前缀</b>：每个 Chunk 携带层级路径（如 "第一章 > 1.1 概述"），增强检索可解释性</li>
@@ -31,7 +30,7 @@ import java.util.regex.Pattern;
  * {@code maxTokens - curr.tokenCount} 趋近 0，重叠会被压缩甚至跳过。</p>
  *
  * <h3>降级策略</h3>
- * 嵌入模型不可用或语义切分异常时，自动降级为纯 token 计数切分，保证服务不中断。
+ * 超长片段统一按句子边界聚合、受 token 上限约束，单句超限时按 token 硬切，保证服务不中断。
  */
 @Slf4j
 public class MarkdownDocumentChunker {
@@ -108,25 +107,15 @@ public class MarkdownDocumentChunker {
     /** Token 计数估算器 */
     private final TokenCountEstimator tokenEstimator;
 
-    /** 嵌入模型，可为 null（降级为纯 token 切分） */
-    private final EmbeddingModel embeddingModel;
-
-    /** 语义切分相似度阈值 */
-    private final double semanticThreshold;
-
     /**
      * 构造 Markdown 文档切片器。
      */
     public MarkdownDocumentChunker(int minTokens, int maxTokens, int overlapTokens,
-                                   TokenCountEstimator tokenEstimator,
-                                   EmbeddingModel embeddingModel,
-                                   double semanticThreshold) {
+                                   TokenCountEstimator tokenEstimator) {
         this.minTokens = minTokens;
         this.maxTokens = maxTokens;
         this.overlapTokens = overlapTokens;
         this.tokenEstimator = tokenEstimator;
-        this.embeddingModel = embeddingModel;
-        this.semanticThreshold = semanticThreshold;
 
         // 预留重叠空间：切片目标上限 = maxTokens - overlapTokens
         int reserved = Math.max(0, overlapTokens);
@@ -557,7 +546,7 @@ public class MarkdownDocumentChunker {
                 currentTokens = headerTokens;
 
             } else if (blockTokens > effectiveMaxTokens && block.isSplittable) {
-                // 可拆分超大块（如超长段落）：语义切分
+                // 可拆分超大块（如超长段落）：按句子边界切分
                 if (currentChunk.length() > header.length()) {
                     chunks.add(createChunk(currentChunk.toString().stripTrailing(),
                             contextPrefix));
@@ -669,7 +658,7 @@ public class MarkdownDocumentChunker {
         return blocks;
     }
 
-    // ======================== 语义动态切分 ========================
+    // ======================== 超长段落切分 ========================
 
     private List<Chunk> splitLongParagraph(String header, String paragraph,
                                            String contextPrefix) {
@@ -692,123 +681,10 @@ public class MarkdownDocumentChunker {
         }
         if (sentences.isEmpty()) return chunks;
 
-        try {
-            if (embeddingModel != null) {
-                return semanticChunk(header, sentences, contextPrefix);
-            }
-        } catch (Exception e) {
-            log.warn("语义切分异常，降级为 token 切分。错误: {}", e.getMessage());
-        }
-
-        return splitLongParagraphByTokenFallback(header, sentences, contextPrefix);
+        return splitLongParagraphByToken(header, sentences, contextPrefix);
     }
 
-    private List<Chunk> semanticChunk(String header, List<String> sentences,
-                                      String contextPrefix) {
-        List<Chunk> chunks = new ArrayList<>();
-        StringBuilder currentChunk = new StringBuilder(header);
-        int currentTokens = tokenEstimator.estimateTokenCountInText(header);
-        List<String> currentSentences = new ArrayList<>();
-        float[] accumulatedVector = null;
-
-        for (String sentence : sentences) {
-            int sentenceTokens = tokenEstimator.estimateTokenCountInText(sentence);
-
-            if (currentSentences.isEmpty()) {
-                currentSentences.add(sentence);
-                currentChunk.append(sentence);
-                currentTokens += sentenceTokens;
-                accumulatedVector = embedSentence(sentence);
-                if (accumulatedVector == null) {
-                    throw new RuntimeException("无法获取句子向量");
-                }
-                continue;
-            }
-
-            boolean wouldExceedTokens = (currentTokens + sentenceTokens > effectiveMaxTokens);
-            boolean isSemanticShift = false;
-
-            if (!wouldExceedTokens) {
-                float[] sentenceVec = embedSentence(sentence);
-                if (sentenceVec != null) {
-                    double similarity = cosineSimilarity(
-                            accumulatedVector, sentenceVec);
-                    if (similarity < semanticThreshold) {
-                        isSemanticShift = true;
-                        log.debug("语义转折: 相似度 {} < 阈值 {}",
-                                String.format("%.3f", similarity),
-                                semanticThreshold);
-                    }
-                } else {
-                    isSemanticShift = true;
-                    log.warn("句子向量获取失败，强制切分");
-                }
-            }
-
-            if (wouldExceedTokens || isSemanticShift) {
-                if (currentChunk.length() > header.length()) {
-                    chunks.add(createChunk(currentChunk.toString().stripTrailing(),
-                            contextPrefix));
-                }
-                currentChunk = new StringBuilder(header);
-                currentSentences.clear();
-                currentChunk.append(sentence);
-                currentTokens = tokenEstimator.estimateTokenCountInText(header)
-                        + sentenceTokens;
-                currentSentences.add(sentence);
-                accumulatedVector = embedSentence(sentence);
-                if (accumulatedVector == null) {
-                    throw new RuntimeException("重新初始化向量失败");
-                }
-            } else {
-                float[] sentenceVec = embedSentence(sentence);
-                if (sentenceVec != null) {
-                    int count = currentSentences.size();
-                    for (int i = 0; i < accumulatedVector.length; i++) {
-                        accumulatedVector[i] =
-                                (accumulatedVector[i] * count + sentenceVec[i])
-                                        / (count + 1);
-                    }
-                }
-                currentSentences.add(sentence);
-                currentChunk.append(sentence);
-                currentTokens += sentenceTokens;
-            }
-        }
-
-        if (currentChunk.length() > header.length()) {
-            chunks.add(createChunk(currentChunk.toString().stripTrailing(),
-                    contextPrefix));
-        }
-        return chunks;
-    }
-
-    private float[] embedSentence(String sentence) {
-        try {
-            var response = embeddingModel.embed(sentence);
-            if (response != null && response.content() != null
-                    && response.content().vector() != null) {
-                return response.content().vector().clone();
-            }
-        } catch (Exception e) {
-            log.warn("Embedding 调用失败: {}", e.getMessage());
-        }
-        return null;
-    }
-
-    private double cosineSimilarity(float[] vec1, float[] vec2) {
-        if (vec1 == null || vec2 == null || vec1.length == 0) return 0.0;
-        double dotProduct = 0.0, norm1 = 0.0, norm2 = 0.0;
-        for (int i = 0; i < vec1.length; i++) {
-            dotProduct += vec1[i] * vec2[i];
-            norm1 += vec1[i] * vec1[i];
-            norm2 += vec2[i] * vec2[i];
-        }
-        return (norm1 == 0 || norm2 == 0) ? 0.0
-                : dotProduct / (Math.sqrt(norm1) * Math.sqrt(norm2));
-    }
-
-    private List<Chunk> splitLongParagraphByTokenFallback(
+    private List<Chunk> splitLongParagraphByToken(
             String header, List<String> sentences, String contextPrefix) {
         List<Chunk> chunks = new ArrayList<>();
         StringBuilder current = new StringBuilder(header);
@@ -858,7 +734,7 @@ public class MarkdownDocumentChunker {
      * <h3>按 token 上限硬切文本</h3>
      *
      * <p>用二分法定位最长可容纳前缀，并在切点前的窗口内尽量回退到换行或标点处，
-     * 避免把一行内容从中间截断。用于兜住「语义切分不可用」的超长片段。</p>
+     * 避免把一行内容从中间截断。用于兜住单句本身超过 token 上限的超长片段。</p>
      *
      * @param text      待切文本
      * @param maxTokens 单段 token 上限

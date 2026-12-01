@@ -74,7 +74,8 @@ public class LocalLLMRewriter {
     /** Token 消耗计量（系统看板数据源） */
     private final TokenUsageRecorder tokenUsageRecorder;
 
-    @Value("${query-rewrite.local-llm.rewrite-timeout-ms:10000}")
+    /** 超时兜底值，运行时以参数管理 queryRewrite.llmTimeoutMs 优先 */
+    @Value("${query-rewrite.local-llm.rewrite-timeout-ms:3000}")
     private long rewriteTimeoutMs;
 
     @Value("${query-rewrite.local-llm.enabled:false}")

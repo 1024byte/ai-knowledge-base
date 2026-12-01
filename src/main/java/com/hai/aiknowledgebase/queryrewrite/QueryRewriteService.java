@@ -87,7 +87,7 @@ public class QueryRewriteService{
     private final TokenUsageRecorder tokenUsageRecorder;
 
     /** 全局改写开关兜底值（yml），运行时以参数管理 queryRewrite.enabled 优先 */
-    @Value("${query-rewrite.enabled:true}")
+    @Value("${query-rewrite.enabled:false}")
     private boolean enabled;
 
     @Autowired(required = false)

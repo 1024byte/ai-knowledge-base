@@ -88,9 +88,8 @@ public class DocumentRouter {
 
         String cacheKey = buildCacheKey(plan.minTokens(), plan.maxTokens(), plan.overlapTokens());
         MarkdownDocumentChunker chunker = chunkerCache.computeIfAbsent(cacheKey, key ->
-                // AUTO 场景不做语义切分，传 null 避免无意义的向量计算
                 new MarkdownDocumentChunker(plan.minTokens(), plan.maxTokens(), plan.overlapTokens(),
-                        tokenEstimator, null, 0.0));
+                        tokenEstimator));
 
         List<MarkdownDocumentChunker.Chunk> chunks = chunker.chunk(content);
         log.info("文档 [{}] 切分完成: {} 个 chunk（min={}, max={}, overlap={}, 实际正文目标={}）",

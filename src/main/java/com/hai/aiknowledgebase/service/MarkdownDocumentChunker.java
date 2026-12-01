@@ -76,6 +76,12 @@ public class MarkdownDocumentChunker {
     /** 有意义的重叠最小 token 阈值，低于此值视为配置不合理 */
     private static final int MIN_MEANINGFUL_OVERLAP = 10;
 
+    /** 硬切兜底的最小 token 上限，防止极端配置下切出空串或死循环 */
+    private static final int MIN_HARD_SPLIT_TOKENS = 32;
+
+    /** 硬切时向前回退寻找换行/标点的字符窗口 */
+    private static final int HARD_SPLIT_LOOKBACK_CHARS = 120;
+
     // ======================== 配置参数 ========================
 
     /** 每个 Chunk 的最小 token 数，低于此值的 Chunk 会尝试与相邻 Chunk 合并 */
@@ -151,8 +157,15 @@ public class MarkdownDocumentChunker {
         // 步骤5：预计算父上下文
         computeParentText(overlappedChunks);
 
-        log.debug("切片完成: {} 个 section → {} 个原始 chunk → {} 个重叠 chunk",
-                sections.size(), rawChunks.size(), overlappedChunks.size());
+        long hardSplitCount = overlappedChunks.stream().filter(Chunk::hardSplit).count();
+        if (hardSplitCount > 0) {
+            log.warn("切片完成: {} 个 section → {} 个 chunk，其中 {} 个由硬切产生" +
+                            "（原文缺少标点或空行过长，可能切断语义，建议检查文档结构）",
+                    sections.size(), overlappedChunks.size(), hardSplitCount);
+        } else {
+            log.debug("切片完成: {} 个 section → {} 个原始 chunk → {} 个重叠 chunk",
+                    sections.size(), rawChunks.size(), overlappedChunks.size());
+        }
         return overlappedChunks;
     }
 
@@ -579,9 +592,13 @@ public class MarkdownDocumentChunker {
      * 创建 Chunk 对象。tokenCount 按最终文本（含上下文前缀）重新估算。
      */
     private Chunk createChunk(String rawText, String contextPrefix) {
+        return createChunk(rawText, contextPrefix, false);
+    }
+
+    private Chunk createChunk(String rawText, String contextPrefix, boolean hardSplit) {
         String finalText = wrapWithContext(rawText, contextPrefix);
         int realTokens = tokenEstimator.estimateTokenCountInText(finalText);
-        return new Chunk(finalText, realTokens, contextPrefix);
+        return new Chunk(finalText, realTokens, contextPrefix, null, hardSplit);
     }
 
     private List<ContentBlock> splitIntoBlocks(String content) {
@@ -801,6 +818,24 @@ public class MarkdownDocumentChunker {
             if (sentence.isBlank()) continue;
             int sTokens = tokenEstimator.estimateTokenCountInText(sentence);
 
+            // 单句本身超过上限（无标点的目录、超长代码行等）：必须硬切，
+            // 否则会原样输出一个远超上限的切片（曾出现 5521 token / 上限 435 的情况）
+            if (sTokens > effectiveMaxTokens) {
+                if (current.length() > header.length()) {
+                    chunks.add(createChunk(current.toString().stripTrailing(), contextPrefix));
+                    current = new StringBuilder(header);
+                    currentTokens = tokenEstimator.estimateTokenCountInText(header);
+                }
+                List<String> pieces = hardSplitByTokens(sentence, effectiveMaxTokens);
+                log.warn("单句 token 数 ({}) 超过上限 ({})，已硬切为 {} 段；" +
+                                "常见于缺少标点或空行的长文本（目录、代码行、表格）",
+                        sTokens, effectiveMaxTokens, pieces.size());
+                for (String piece : pieces) {
+                    chunks.add(createChunk(header + piece, contextPrefix, true));
+                }
+                continue;
+            }
+
             if (currentTokens + sTokens > effectiveMaxTokens
                     && current.length() > header.length()) {
                 chunks.add(createChunk(current.toString().stripTrailing(),
@@ -817,6 +852,59 @@ public class MarkdownDocumentChunker {
                     contextPrefix));
         }
         return chunks;
+    }
+
+    /**
+     * <h3>按 token 上限硬切文本</h3>
+     *
+     * <p>用二分法定位最长可容纳前缀，并在切点前的窗口内尽量回退到换行或标点处，
+     * 避免把一行内容从中间截断。用于兜住「语义切分不可用」的超长片段。</p>
+     *
+     * @param text      待切文本
+     * @param maxTokens 单段 token 上限
+     * @return 每段 token 数均不超过上限的文本片段
+     */
+    private List<String> hardSplitByTokens(String text, int maxTokens) {
+        List<String> parts = new ArrayList<>();
+        if (text == null || text.isEmpty()) {
+            return parts;
+        }
+        int limit = Math.max(maxTokens, MIN_HARD_SPLIT_TOKENS);
+        int start = 0;
+        while (start < text.length()) {
+            int low = start + 1;
+            int high = text.length();
+            int best = start + 1;
+            while (low <= high) {
+                int mid = (low + high) >>> 1;
+                if (tokenEstimator.estimateTokenCountInText(text.substring(start, mid)) <= limit) {
+                    best = mid;
+                    low = mid + 1;
+                } else {
+                    high = mid - 1;
+                }
+            }
+
+            int cut = best;
+            if (cut < text.length()) {
+                int lookback = Math.max(start + 1, cut - HARD_SPLIT_LOOKBACK_CHARS);
+                for (int i = cut; i > lookback; i--) {
+                    char c = text.charAt(i - 1);
+                    if (c == '\n' || c == '。' || c == '！' || c == '？'
+                            || c == '.' || c == '；' || c == ';') {
+                        cut = i;
+                        break;
+                    }
+                }
+            }
+
+            String piece = text.substring(start, cut).strip();
+            if (!piece.isEmpty()) {
+                parts.add(piece);
+            }
+            start = cut;
+        }
+        return parts;
     }
 
     // ======================== 合并小 Chunk ========================
@@ -925,7 +1013,8 @@ public class MarkdownDocumentChunker {
                 int newTokens = tokenEstimator.estimateTokenCountInText(newText);
                 log.debug("[overlap] chunk#{} 期望={}, 实际增加={} tokens",
                         i, actualTarget, newTokens - curr.tokenCount);
-                result.add(new Chunk(newText, newTokens, curr.contextPrefix));
+                result.add(new Chunk(newText, newTokens, curr.contextPrefix,
+                        curr.metadata(), curr.hardSplit()));
             } else {
                 result.add(curr);
             }
@@ -1020,22 +1109,31 @@ public class MarkdownDocumentChunker {
         private final int tokenCount;
         private final String contextPrefix;
         private final Map<String, String> metadata;
+        /** 是否由「单句超长硬切」产生，用于统计与告警 */
+        private final boolean hardSplit;
 
         public Chunk(String text, int tokenCount, String contextPrefix) {
-            this(text, tokenCount, contextPrefix, new HashMap<>());
+            this(text, tokenCount, contextPrefix, new HashMap<>(), false);
         }
 
         public Chunk(String text, int tokenCount, String contextPrefix, Map<String, String> metadata) {
+            this(text, tokenCount, contextPrefix, metadata, false);
+        }
+
+        public Chunk(String text, int tokenCount, String contextPrefix,
+                     Map<String, String> metadata, boolean hardSplit) {
             this.text = text;
             this.tokenCount = tokenCount;
             this.contextPrefix = contextPrefix;
             this.metadata = metadata != null ? metadata : new HashMap<>();
+            this.hardSplit = hardSplit;
         }
 
         public String text() { return text; }
         public int tokenCount() { return tokenCount; }
         public String contextPrefix() { return contextPrefix; }
         public Map<String, String> metadata() { return metadata; }
+        public boolean hardSplit() { return hardSplit; }
 
         /**
          * 返回不含上下文前缀的正文。

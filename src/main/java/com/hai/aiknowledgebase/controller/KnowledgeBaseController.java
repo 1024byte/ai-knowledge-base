@@ -1,9 +1,12 @@
 package com.hai.aiknowledgebase.controller;
 
 import com.hai.aiknowledgebase.common.Result;
+import com.hai.aiknowledgebase.dto.ChunkPreviewRequest;
+import com.hai.aiknowledgebase.dto.ChunkPreviewVO;
 import com.hai.aiknowledgebase.dto.KnowledgeBaseRequest;
 import com.hai.aiknowledgebase.dto.KnowledgeBaseVO;
 import com.hai.aiknowledgebase.exception.BusinessException;
+import com.hai.aiknowledgebase.service.DocumentChunkerService;
 import com.hai.aiknowledgebase.service.KnowledgeBaseService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -34,6 +37,7 @@ import java.util.Map;
 public class KnowledgeBaseController {
 
     private final KnowledgeBaseService knowledgeBaseService;
+    private final DocumentChunkerService documentChunkerService;
 
     /**
      * <h3>创建知识库</h3>
@@ -60,6 +64,35 @@ public class KnowledgeBaseController {
         log.info("创建知识库请求: name={}", request.getName());
         KnowledgeBaseVO vo = knowledgeBaseService.create(request);
         return Result.success(vo);
+    }
+
+    /**
+     * <h3>切片预览</h3>
+     *
+     * <p>用与正式入库相同的分派链路试切示例文本，返回实际生效的尺寸方案与切块结果。</p>
+     *
+     * <h4>请求示例</h4>
+     * <pre>{@code
+     * POST /api/knowledge-bases/chunk-preview
+     * {
+     *   "text": "# 标题\n正文内容……",
+     *   "chunkLength": 512,
+     *   "overlapLength": 77,
+     *   "splitStrategy": "AUTO"
+     * }
+     * }</pre>
+     *
+     * @param request 预览请求
+     * @return 切块结果与生效参数
+     */
+    @PostMapping("/chunk-preview")
+    public Result<ChunkPreviewVO> previewChunks(@RequestBody ChunkPreviewRequest request) {
+        return Result.success(documentChunkerService.preview(
+                request.getText(),
+                request.getChunkLength(),
+                request.getOverlapLength(),
+                request.getSplitStrategy(),
+                request.getLimit()));
     }
 
     /**

@@ -105,6 +105,8 @@ public class ModelClientFactory {
                 .temperature(profile.getTemperature())
                 .maxTokens(profile.getMaxTokens())
                 .timeout(timeoutOf(profile))
+                // langchain4j 已默认在流式请求中携带 stream_options(include_usage)，
+                // 不可再通过 customParameters 注入，否则请求体出现重复字段被服务端 400 拒绝
                 .build();
     }
 

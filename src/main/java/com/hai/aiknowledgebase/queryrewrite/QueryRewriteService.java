@@ -3,11 +3,18 @@ package com.hai.aiknowledgebase.queryrewrite;
 import com.hai.aiknowledgebase.annotation.Timed;
 import com.hai.aiknowledgebase.config.ThresholdsConfig;
 import com.hai.aiknowledgebase.dto.*;
+import com.hai.aiknowledgebase.entity.TokenUsageLog;
 import com.hai.aiknowledgebase.service.ParamValueProvider;
 import com.hai.aiknowledgebase.service.QueryRewriteConfigLoader;
+import com.hai.aiknowledgebase.service.TokenUsageRecorder;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.model.chat.response.ChatResponse;
+import dev.langchain4j.model.output.TokenUsage;
 import com.hai.aiknowledgebase.model.ChatModelProvider;
+import com.hai.aiknowledgebase.model.ModelBizType;
+import com.hai.aiknowledgebase.model.ModelProfile;
+import com.hai.aiknowledgebase.model.ModelProviderType;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -75,6 +82,9 @@ public class QueryRewriteService{
 
     /** 参数值读取器：查询改写开关支持参数管理热更 */
     private final ParamValueProvider paramValueProvider;
+
+    /** Token 消耗计量（系统看板数据源） */
+    private final TokenUsageRecorder tokenUsageRecorder;
 
     /** 全局改写开关兜底值（yml），运行时以参数管理 queryRewrite.enabled 优先 */
     @Value("${query-rewrite.enabled:true}")
@@ -255,10 +265,58 @@ public class QueryRewriteService{
                 最新用户查询：%s
                 消解后查询：""", historyText, query);
 
-        return chatModelProvider.chat().chat(
+        ChatResponse response = chatModelProvider.chat().chat(
                 SystemMessage.from("你是一个指代消解助手。只返回消解后的查询文本，不要任何解释。"),
                 UserMessage.from(prompt)
-        ).aiMessage().text();
+        );
+        recordCoreferenceUsage(response, prompt);
+        return response.aiMessage() == null ? null : response.aiMessage().text();
+    }
+
+    /**
+     * 记录指代消解的 token 消耗。
+     *
+     * <p>指代消解用的是 CHAT 模型（与生成回答同一份配置与账单），
+     * 因此计入 {@code CHAT} 业务类型，避免看板漏掉这次隐性调用。</p>
+     */
+    private void recordCoreferenceUsage(ChatResponse response, String prompt) {
+        try {
+            ModelProfile profile = chatModelProvider.currentProfile(ModelBizType.CHAT);
+            TokenUsage usage = response == null ? null : response.tokenUsage();
+
+            int promptTokens;
+            int completionTokens;
+            int totalTokens;
+            boolean estimated;
+            if (usage != null && usage.totalTokenCount() != null) {
+                promptTokens = usage.inputTokenCount() == null ? 0 : usage.inputTokenCount();
+                completionTokens = usage.outputTokenCount() == null ? 0 : usage.outputTokenCount();
+                totalTokens = usage.totalTokenCount();
+                estimated = false;
+            } else {
+                promptTokens = prompt == null ? 0 : (int) Math.ceil(prompt.length() / 1.5);
+                completionTokens = response == null || response.aiMessage() == null
+                        ? 0 : (int) Math.ceil(response.aiMessage().text().length() / 1.5);
+                totalTokens = promptTokens + completionTokens;
+                estimated = true;
+            }
+
+            tokenUsageRecorder.record(TokenUsageLog.builder()
+                    .bizType("CHAT")
+                    .provider(profile == null ? "BOOTSTRAP" : profile.getProvider().name())
+                    .modelName(response != null && response.modelName() != null
+                            ? response.modelName() : (profile == null ? null : profile.getModelName()))
+                    .isCloud(profile == null || profile.getProvider() != ModelProviderType.OLLAMA)
+                    .isEstimated(estimated)
+                    .promptTokens(promptTokens)
+                    .completionTokens(completionTokens)
+                    .totalTokens(totalTokens)
+                    .success(true)
+                    .refId("coreference")
+                    .build());
+        } catch (Exception e) {
+            log.warn("Token 计量失败(指代消解): {}", e.getMessage());
+        }
     }
 
 

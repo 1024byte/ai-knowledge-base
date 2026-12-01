@@ -4,6 +4,8 @@ import com.hai.aiknowledgebase.common.CustomDocument;
 import com.hai.aiknowledgebase.common.FileUtils;
 import com.hai.aiknowledgebase.common.SplitStrategy;
 import com.hai.aiknowledgebase.config.ThresholdsConfig;
+import com.hai.aiknowledgebase.dto.ChunkPreviewVO;
+import com.hai.aiknowledgebase.exception.BusinessException;
 import dev.langchain4j.data.document.Document;
 import dev.langchain4j.data.document.DocumentSplitter;
 import dev.langchain4j.data.document.Metadata;
@@ -157,12 +159,72 @@ public class DocumentChunkerService implements DocumentSplitter {
 
     // ======================== 内部方法 ========================
 
+    /**
+     * <h3>切片预览</h3>
+     *
+     * <p>用与正式入库完全相同的分派链路（{@link #chunkByStrategy}）试切示例文本，
+     * 保证用户在界面上看到的效果与实际入库一致。</p>
+     *
+     * @param text          示例文本
+     * @param chunkLength   切片长度（null 取全局）
+     * @param overlapLength 重叠长度（null 取全局）
+     * @param splitStrategy 切片策略（null 按 AUTO）
+     * @param limit         最多返回的切片数
+     * @return 预览结果（含实际生效的尺寸方案）
+     */
+    public ChunkPreviewVO preview(String text, Integer chunkLength, Integer overlapLength,
+                                  String splitStrategy, Integer limit) {
+        if (text == null || text.isBlank()) {
+            throw new BusinessException("示例文本不能为空");
+        }
+        int maxLimit = (limit == null || limit <= 0) ? 20 : Math.min(limit, 100);
+
+        ChunkSizePlan plan = documentRouter.resolvePlan(chunkLength, overlapLength);
+
+        CustomDocument document = CustomDocument.builder()
+                .fileName("preview.md")
+                .format(CustomDocument.Format.MD)
+                .content(text)
+                .build();
+
+        List<MarkdownDocumentChunker.Chunk> chunks =
+                chunkByStrategy(document, splitStrategy, chunkLength, overlapLength);
+
+        List<ChunkPreviewVO.ChunkItem> items = new ArrayList<>();
+        for (int i = 0; i < Math.min(chunks.size(), maxLimit); i++) {
+            MarkdownDocumentChunker.Chunk chunk = chunks.get(i);
+            items.add(new ChunkPreviewVO.ChunkItem(
+                    i, chunk.tokenCount(), chunk.text(), chunk.hardSplit()));
+        }
+        long hardSplitCount = chunks.stream()
+                .filter(MarkdownDocumentChunker.Chunk::hardSplit)
+                .count();
+
+        log.info("切片预览: 输入 {} 字符 → {} 个 chunk（其中 {} 个硬切；max={}, overlap={}, min={}(自动), 目标={}）",
+                text.length(), chunks.size(), hardSplitCount, plan.maxTokens(),
+                plan.overlapTokens(), plan.minTokens(), plan.effectiveMaxTokens());
+
+        return ChunkPreviewVO.builder()
+                .maxTokens(plan.maxTokens())
+                .overlapTokens(plan.overlapTokens())
+                .minTokens(plan.minTokens())
+                .effectiveMaxTokens(plan.effectiveMaxTokens())
+                .totalChunks(chunks.size())
+                .hardSplitChunks((int) hardSplitCount)
+                .truncated(chunks.size() > maxLimit)
+                .chunks(items)
+                .build();
+    }
+
     private MarkdownDocumentChunker createChunker() {
+        int maxTokens = paramValueProvider.getInt("chunk.maxTokens", FALLBACK_MAX_TOKENS);
+        int overlapTokens = paramValueProvider.getInt("chunk.overlapTokens", FALLBACK_OVERLAP_TOKENS);
+        ChunkSizePlan plan = ChunkSizePlan.of(maxTokens, overlapTokens);
         return new MarkdownDocumentChunker(
-                paramValueProvider.getInt("chunk.minTokens", FALLBACK_MIN_TOKENS),
-                paramValueProvider.getInt("chunk.maxTokens", FALLBACK_MAX_TOKENS),
-                paramValueProvider.getInt("chunk.overlapTokens", FALLBACK_OVERLAP_TOKENS),
-                tokenCountEstimator ,
+                plan.minTokens(),
+                plan.maxTokens(),
+                plan.overlapTokens(),
+                tokenCountEstimator,
                 embeddingModel,
                 thresholdsConfig.getChunking().getSemantic()
         );

@@ -26,7 +26,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * </pre>
  *
  * <p>参数优先级：知识库显式配置（chunkLength / overlapLength）&gt;
- * 参数管理中的 chunk.maxTokens / chunk.minTokens / chunk.overlapTokens &gt; 代码兜底常量。</p>
+ * 参数管理中的 chunk.maxTokens / chunk.overlapTokens &gt; 代码兜底常量。
+ * 最小块不参与配置，由 {@link ChunkSizePlan} 按长度自动推导。</p>
  */
 @Slf4j
 @Component
@@ -34,7 +35,6 @@ import java.util.concurrent.ConcurrentHashMap;
 public class DocumentRouter {
 
     /** 全局参数缺失时的兜底切片长度 */
-    private static final int FALLBACK_MIN_TOKENS = 400;
     private static final int FALLBACK_MAX_TOKENS = 800;
     private static final int FALLBACK_OVERLAP_TOKENS = 160;
 
@@ -84,30 +84,34 @@ public class DocumentRouter {
                                                              Integer chunkLength,
                                                              Integer overlapLength,
                                                              String fileName) {
-        int maxTokens = (chunkLength != null && chunkLength > 0)
-                ? chunkLength
-                : paramValueProvider.getInt("chunk.maxTokens", FALLBACK_MAX_TOKENS);
-        int minTokens = Math.min(
-                paramValueProvider.getInt("chunk.minTokens", FALLBACK_MIN_TOKENS), maxTokens);
-        int overlapTokens = (overlapLength != null && overlapLength >= 0)
-                ? overlapLength
-                : paramValueProvider.getInt("chunk.overlapTokens", FALLBACK_OVERLAP_TOKENS);
-        overlapTokens = Math.max(0, Math.min(overlapTokens, maxTokens - 1));
+        ChunkSizePlan plan = resolvePlan(chunkLength, overlapLength);
 
-        final int finalMinTokens = minTokens;
-        final int finalMaxTokens = maxTokens;
-        final int finalOverlapTokens = overlapTokens;
-
-        String cacheKey = buildCacheKey(finalMinTokens, finalMaxTokens, finalOverlapTokens);
+        String cacheKey = buildCacheKey(plan.minTokens(), plan.maxTokens(), plan.overlapTokens());
         MarkdownDocumentChunker chunker = chunkerCache.computeIfAbsent(cacheKey, key ->
                 // AUTO 场景不做语义切分，传 null 避免无意义的向量计算
-                new MarkdownDocumentChunker(finalMinTokens, finalMaxTokens, finalOverlapTokens,
+                new MarkdownDocumentChunker(plan.minTokens(), plan.maxTokens(), plan.overlapTokens(),
                         tokenEstimator, null, 0.0));
 
         List<MarkdownDocumentChunker.Chunk> chunks = chunker.chunk(content);
-        log.info("文档 [{}] 切分完成: {} 个 chunk（min={}, max={}, overlap={}）",
-                fileName, chunks.size(), finalMinTokens, finalMaxTokens, finalOverlapTokens);
+        log.info("文档 [{}] 切分完成: {} 个 chunk（min={}, max={}, overlap={}, 实际正文目标={}）",
+                fileName, chunks.size(), plan.minTokens(), plan.maxTokens(),
+                plan.overlapTokens(), plan.effectiveMaxTokens());
         return chunks;
+    }
+
+    /**
+     * 解析切片尺寸：知识库显式配置优先，其次全局参数管理，最小块按长度自动推导。
+     *
+     * <p>预览接口与正式入库共用此方法，保证「所见即所得」。</p>
+     */
+    public ChunkSizePlan resolvePlan(Integer chunkLength, Integer overlapLength) {
+        int maxTokens = (chunkLength != null && chunkLength > 0)
+                ? chunkLength
+                : paramValueProvider.getInt("chunk.maxTokens", FALLBACK_MAX_TOKENS);
+        int overlapTokens = (overlapLength != null && overlapLength >= 0)
+                ? overlapLength
+                : paramValueProvider.getInt("chunk.overlapTokens", FALLBACK_OVERLAP_TOKENS);
+        return ChunkSizePlan.of(maxTokens, overlapTokens);
     }
 
     private String buildCacheKey(int minTokens, int maxTokens, int overlapTokens) {

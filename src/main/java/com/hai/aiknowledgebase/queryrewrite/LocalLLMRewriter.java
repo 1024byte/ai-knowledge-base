@@ -5,10 +5,17 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import com.hai.aiknowledgebase.config.ThresholdsConfig;
 import com.hai.aiknowledgebase.dto.QueryRewriteResult;
 import com.hai.aiknowledgebase.dto.RewritePath;
+import com.hai.aiknowledgebase.entity.TokenUsageLog;
 import com.hai.aiknowledgebase.service.ParamValueProvider;
+import com.hai.aiknowledgebase.service.TokenUsageRecorder;
 import dev.langchain4j.data.embedding.Embedding;
+import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.embedding.EmbeddingModel;
+import dev.langchain4j.model.output.TokenUsage;
 import com.hai.aiknowledgebase.model.ChatModelProvider;
+import com.hai.aiknowledgebase.model.ModelBizType;
+import com.hai.aiknowledgebase.model.ModelProfile;
+import com.hai.aiknowledgebase.model.ModelProviderType;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -64,6 +71,8 @@ public class LocalLLMRewriter {
     private final ThresholdsConfig thresholdsConfig;
     /** 参数值读取器：改写开关 / 超时 / 保真度阈值支持参数管理热更 */
     private final ParamValueProvider paramValueProvider;
+    /** Token 消耗计量（系统看板数据源） */
+    private final TokenUsageRecorder tokenUsageRecorder;
 
     @Value("${query-rewrite.local-llm.rewrite-timeout-ms:10000}")
     private long rewriteTimeoutMs;
@@ -84,12 +93,14 @@ public class LocalLLMRewriter {
                                @Qualifier("rewriteTaskExecutor") ThreadPoolTaskExecutor rewriteTaskExecutor,
                                ThresholdsConfig thresholdsConfig,
                                ParamValueProvider paramValueProvider,
-                               ChatModelProvider chatModelProvider) {
+                               ChatModelProvider chatModelProvider,
+                               TokenUsageRecorder tokenUsageRecorder) {
         this.embeddingModel = embeddingModel;
         this.rewriteTaskExecutor = rewriteTaskExecutor;
         this.thresholdsConfig = thresholdsConfig;
         this.paramValueProvider = paramValueProvider;
         this.chatModelProvider = chatModelProvider;
+        this.tokenUsageRecorder = tokenUsageRecorder;
     }
 
     /**
@@ -245,12 +256,16 @@ public class LocalLLMRewriter {
     private String callWithTimeout(String prompt) {
         // 超时时间：参数管理热更优先，yml 兜底
         long timeoutMs = paramValueProvider.getInt("queryRewrite.llmTimeoutMs", (int) rewriteTimeoutMs);
-        Future<String> future = rewriteTaskExecutor.submit(() ->
-                chatModelProvider.rewrite().chat(
-                        dev.langchain4j.data.message.SystemMessage.from(REWRITE_SYSTEM_PROMPT),
-                        dev.langchain4j.data.message.UserMessage.from(prompt)
-                ).aiMessage().text()
-        );
+        Future<String> future = rewriteTaskExecutor.submit(() -> {
+            long start = System.currentTimeMillis();
+            ChatResponse response = chatModelProvider.rewrite().chat(
+                    dev.langchain4j.data.message.SystemMessage.from(REWRITE_SYSTEM_PROMPT),
+                    dev.langchain4j.data.message.UserMessage.from(prompt)
+            );
+            String text = response.aiMessage() == null ? null : response.aiMessage().text();
+            recordRewriteUsage(response, prompt, text, System.currentTimeMillis() - start);
+            return text;
+        });
         try {
             return future.get(timeoutMs, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
@@ -260,6 +275,54 @@ public class LocalLLMRewriter {
         } catch (Exception e) {
             throw new RuntimeException("改写失败", e);
         }
+    }
+
+    /**
+     * 记录一次改写调用的 token 消耗。
+     *
+     * <p>优先使用模型返回的真实 usage；缺失时按字符数估算并标记 {@code isEstimated=true}。</p>
+     */
+    private void recordRewriteUsage(ChatResponse response, String prompt, String answer, long latencyMs) {
+        try {
+            ModelProfile profile = chatModelProvider.currentProfile(ModelBizType.REWRITE);
+            TokenUsage usage = response == null ? null : response.tokenUsage();
+
+            int promptTokens;
+            int completionTokens;
+            int totalTokens;
+            boolean estimated;
+            if (usage != null && usage.totalTokenCount() != null) {
+                promptTokens = usage.inputTokenCount() == null ? 0 : usage.inputTokenCount();
+                completionTokens = usage.outputTokenCount() == null ? 0 : usage.outputTokenCount();
+                totalTokens = usage.totalTokenCount();
+                estimated = false;
+            } else {
+                promptTokens = estimateByChars(prompt);
+                completionTokens = estimateByChars(answer);
+                totalTokens = promptTokens + completionTokens;
+                estimated = true;
+            }
+
+            tokenUsageRecorder.record(TokenUsageLog.builder()
+                    .bizType("REWRITE")
+                    .provider(profile == null ? "BOOTSTRAP" : profile.getProvider().name())
+                    .modelName(profile == null ? null : profile.getModelName())
+                    .isCloud(profile == null || profile.getProvider() != ModelProviderType.OLLAMA)
+                    .isEstimated(estimated)
+                    .promptTokens(promptTokens)
+                    .completionTokens(completionTokens)
+                    .totalTokens(totalTokens)
+                    .latencyMs(latencyMs)
+                    .success(true)
+                    .build());
+        } catch (Exception e) {
+            log.warn("Token 计量失败(REWRITE): {}", e.getMessage());
+        }
+    }
+
+    /** 字符数粗估 token：中文约 1.5 token/汉字，取保守值。 */
+    private static int estimateByChars(String text) {
+        return text == null ? 0 : (int) Math.ceil(text.length() / 1.5);
     }
 
     private String postProcess(String rewritten, String original) {

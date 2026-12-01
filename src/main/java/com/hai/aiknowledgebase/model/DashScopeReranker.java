@@ -2,7 +2,9 @@ package com.hai.aiknowledgebase.model;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hai.aiknowledgebase.entity.TokenUsageLog;
 import com.hai.aiknowledgebase.service.ParamValueProvider;
+import com.hai.aiknowledgebase.service.TokenUsageRecorder;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -34,13 +36,14 @@ public class DashScopeReranker {
             "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank";
     private static final String DEFAULT_MODEL = "gte-rerank-v2";
     private static final int DEFAULT_TIMEOUT_MS = 15000;
-    private static final int DEFAULT_DOC_MAX_CHARS = 512;
+    private static final int DEFAULT_DOC_MAX_CHARS = 256;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
             .build();
     private final ParamValueProvider paramValueProvider;
+    private final TokenUsageRecorder tokenUsageRecorder;
 
     /**
      * 调用云端精排。
@@ -107,7 +110,37 @@ public class DashScopeReranker {
         int totalTokens = root.path("usage").path("total_tokens").asInt(-1);
         log.info("DashScope Rerank 完成: model={}, docs={}, docMaxChars={}, totalTokens={}, cost={}ms",
                 model, docs.size(), docMaxChars, totalTokens, cost);
+        recordUsage(profile, model, payloadDocs, totalTokens, cost);
         return parseResults(root, docs);
+    }
+
+    /**
+     * 记录精排 token 消耗。
+     *
+     * <p>阿里云正常返回 {@code usage.total_tokens}；若缺失则按字符数估算（约 1.5 token/汉字），
+     * 并标记 {@code isEstimated=true}，避免看板把估算值当成账单值。</p>
+     */
+    private void recordUsage(ModelProfile profile, String model, List<String> payloadDocs,
+                             int totalTokens, long cost) {
+        int tokens = totalTokens;
+        boolean estimated = false;
+        if (tokens < 0) {
+            int chars = payloadDocs.stream().mapToInt(d -> d == null ? 0 : d.length()).sum();
+            tokens = (int) Math.ceil(chars / 1.5);
+            estimated = true;
+        }
+        tokenUsageRecorder.record(TokenUsageLog.builder()
+                .bizType("RERANK")
+                .provider(profile.getProvider() == null ? "DASHSCOPE" : profile.getProvider().name())
+                .modelName(model)
+                .isCloud(true)
+                .isEstimated(estimated)
+                .promptTokens(tokens)
+                .completionTokens(0)
+                .totalTokens(tokens)
+                .latencyMs(cost)
+                .success(true)
+                .build());
     }
 
     private List<RerankResult> parseResults(JsonNode root, List<String> docs) {

@@ -36,7 +36,6 @@ public class GenericDocumentChunker {
     private static final int MIN_HARD_SPLIT_TOKENS = 4;
 
     /** 参数管理未命中（如未执行 param_config.sql）时的代码兜底默认值 */
-    private static final int FALLBACK_MIN_TOKENS = 400;
     private static final int FALLBACK_MAX_TOKENS = 800;
     private static final int FALLBACK_OVERLAP_TOKENS = 160;
 
@@ -58,29 +57,23 @@ public class GenericDocumentChunker {
         }
         // 全局兜底从参数管理读取（热更，仅作用于新入库文档）；知识库级 chunkLength/overlapLength 优先覆盖
         int defaultMax = paramValueProvider.getInt("chunk.maxTokens", FALLBACK_MAX_TOKENS);
-        int defaultMin = paramValueProvider.getInt("chunk.minTokens", FALLBACK_MIN_TOKENS);
         int defaultOverlap = paramValueProvider.getInt("chunk.overlapTokens", FALLBACK_OVERLAP_TOKENS);
 
         int configMaxTokens = (chunkLength != null && chunkLength > 0) ? chunkLength : defaultMax;
         int effectiveOverlapTokens = (overlapLength != null && overlapLength > 0) ? overlapLength : defaultOverlap;
 
-        // 关键：切片阶段目标 = maxTokens - overlapTokens，为重叠预留空间
-        int reserved = Math.max(0, effectiveOverlapTokens);
-        int candidate = configMaxTokens - reserved;
-        // 保底：不能小于 minTokens；若配置不合理（overlap >= max），退化为 max 的一半
-        int effectiveMinTokens = Math.min(defaultMin, configMaxTokens);
-        if (candidate < effectiveMinTokens) {
-            candidate = Math.max(effectiveMinTokens, configMaxTokens / 2);
-        }
-        int effectiveMaxTokens = Math.min(candidate, configMaxTokens);
+        // 统一由 ChunkSizePlan 推导：预留重叠、最小块自动生成（不再读取用户配置的 chunk.minTokens）
+        ChunkSizePlan plan = ChunkSizePlan.of(configMaxTokens, effectiveOverlapTokens);
+        int effectiveMinTokens = plan.minTokens();
+        int effectiveMaxTokens = plan.effectiveMaxTokens();
 
-        log.debug("GenericDocumentChunker: max={}, overlap={}, effectiveMax={}",
-                configMaxTokens, effectiveOverlapTokens, effectiveMaxTokens);
+        log.debug("GenericDocumentChunker: max={}, overlap={}, min={}(自动), effectiveMax={}",
+                plan.maxTokens(), plan.overlapTokens(), effectiveMinTokens, effectiveMaxTokens);
 
         List<String> units = splitIntoUnits(content, strategy, effectiveMaxTokens);
         List<MarkdownDocumentChunker.Chunk> chunks = assemble(units, effectiveMaxTokens);
         chunks = mergeSmallChunks(chunks, effectiveMinTokens, effectiveMaxTokens);
-        return applyOverlap(chunks, effectiveOverlapTokens, configMaxTokens);
+        return applyOverlap(chunks, plan.overlapTokens(), plan.maxTokens());
     }
 
     // ======================== 原子块切分 ========================

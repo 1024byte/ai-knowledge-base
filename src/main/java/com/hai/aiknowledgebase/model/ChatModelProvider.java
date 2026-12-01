@@ -92,6 +92,16 @@ public class ChatModelProvider {
         return safeResolve(ModelBizType.REWRITE) != null;
     }
 
+    /**
+     * 当前生效的指定业务模型配置快照。
+     *
+     * <p>返回 {@code null} 表示回落 yml bootstrap 配置。供 token 计量等旁路逻辑读取
+     * 供应商与模型名，不参与客户端构建。</p>
+     */
+    public ModelProfile currentProfile(ModelBizType type) {
+        return safeResolve(type);
+    }
+
     private ModelProfile safeResolve(ModelBizType type) {
         try {
             return profileResolver.resolve(type);

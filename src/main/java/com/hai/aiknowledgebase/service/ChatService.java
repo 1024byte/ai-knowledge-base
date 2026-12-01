@@ -9,6 +9,7 @@ import com.hai.aiknowledgebase.dto.*;
 import com.hai.aiknowledgebase.retrieve.RankedResult;
 import com.hai.aiknowledgebase.retrieve.RetrievalCoordinator;
 import com.hai.aiknowledgebase.entity.ChatHistory;
+import com.hai.aiknowledgebase.entity.TokenUsageLog;
 import com.hai.aiknowledgebase.exception.BusinessException;
 import com.hai.aiknowledgebase.mapper.ChatHistoryMapper;
 import com.hai.aiknowledgebase.queryrewrite.QueryRewriteService;
@@ -29,7 +30,11 @@ import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
 import dev.langchain4j.model.embedding.EmbeddingModel;
 import com.hai.aiknowledgebase.model.ChatModelProvider;
+import com.hai.aiknowledgebase.model.ModelBizType;
+import com.hai.aiknowledgebase.model.ModelProfile;
+import com.hai.aiknowledgebase.model.ModelProviderType;
 import dev.langchain4j.model.output.Response;
+import dev.langchain4j.model.output.TokenUsage;
 import dev.langchain4j.store.embedding.EmbeddingSearchRequest;
 import dev.langchain4j.store.embedding.EmbeddingSearchResult;
 import dev.langchain4j.store.embedding.EmbeddingStore;
@@ -79,6 +84,8 @@ public class ChatService {
     private final KbPermissionService kbPermissionService;
     /** 参数值读取器，按作用域动态读取检索调优参数（retrieval.topK 等） */
     private final ParamValueProvider paramValueProvider;
+    /** Token 消耗计量（系统看板数据源） */
+    private final TokenUsageRecorder tokenUsageRecorder;
 
     @Value("${chat.prompt.max-context-tokens:3000}")
     private int maxContextTokens;
@@ -132,7 +139,8 @@ public class ChatService {
                        TokenCountEstimator tokenCountEstimator,
                        @Qualifier("chatTaskExecutor") ThreadPoolTaskExecutor chatTaskExecutor,
                        KbPermissionService kbPermissionService,
-                       ParamValueProvider paramValueProvider) {
+                       ParamValueProvider paramValueProvider,
+                       TokenUsageRecorder tokenUsageRecorder) {
         this.chatModelProvider = chatModelProvider;
         this.embeddingStore = embeddingStore;
         this.embeddingModel = embeddingModel;
@@ -144,6 +152,7 @@ public class ChatService {
         this.chatTaskExecutor = chatTaskExecutor;
         this.kbPermissionService = kbPermissionService;
         this.paramValueProvider = paramValueProvider;
+        this.tokenUsageRecorder = tokenUsageRecorder;
     }
 
 
@@ -326,7 +335,7 @@ public class ChatService {
         log.info("LLM 输入: 历史消息={}, 上下文={}/{}, 总估算 token={}",
                 historyMessages.size(), contextResult.usedTokens(), maxContextTokens, totalTokens);
         // 步骤5：调用 LLM 生成回答
-        String answer = callLLM(allMessages);
+        String answer = callLLM(allMessages, sessionId, userId, kbId);
 
         // 步骤6：方案D —— 提取回答中实际引用的 [n] 编号，只保留被真正引用的来源片段
         Set<Integer> cited = extractCitedIndexes(answer);
@@ -473,6 +482,7 @@ public class ChatService {
                             long elapsed = System.currentTimeMillis() - startTime;
                             String answerText = fullAnswer.toString();
                             log.info("LLM 流式生成完成，耗时 {} ms, 总字符数 {}", elapsed, answerText.length());
+                            recordChatUsage(response, allMessages, answerText, elapsed, sessionId, userId, kbId);
 
                             // 方案D：提取回答中实际引用的 [n] 编号，只保留被真正引用的来源片段并更新缓存
                             Set<Integer> cited = extractCitedIndexes(answerText);
@@ -499,7 +509,7 @@ public class ChatService {
                             emitter.complete();
                         } catch (IOException e) {
                             log.warn("SSE 发送 done 事件失败: sessionId={}", sessionId);
-                            emitter.completeWithError(e);
+                            emitter.complete();
                         }
                     }
 
@@ -513,7 +523,10 @@ public class ChatService {
                         } catch (IOException ignored) {
                             // 客户端已断开，忽略
                         } finally {
-                            emitter.completeWithError(error);
+                            // 业务 error 事件已推送，前端据此降级旧接口，正常收尾即可。
+                            // completeWithError 会触发容器 error dispatch，再次经过 Security 鉴权，
+                            // 导致 AccessDeniedException 与 ERR_INCOMPLETE_CHUNKED_ENCODING
+                            emitter.complete();
                         }
                     }
                 });
@@ -526,7 +539,7 @@ public class ChatService {
                             .data("{\"error\":\"服务器内部错误\"}"));
                 } catch (IOException ignored) {
                 }
-                emitter.completeWithError(e);
+                emitter.complete();
             }
         });
 
@@ -615,6 +628,9 @@ public class ChatService {
      * <p>编号 = 下标 + 1，与 {@link #buildContextWithinBudget} 生成的 context 中 [n] 一一对应。
      * 不去重：即使两段文本相同，在上下文中也是不同编号，需保留独立映射供前端按编号定位原文。</p>
      *
+     * <p>空文本片段同样保留并分配编号：{@link #buildContextWithinBudget} 不会跳过空片段，
+     * 若此处跳过会导致后续片段编号与 context 中的 [n] 错位，进而被引用过滤误删。</p>
+     *
      * @param usedSegments 实际进入上下文的片段（顺序即编号顺序）
      * @param scoreMap     片段引用 → 检索分数（来自 RankedResult，按引用身份匹配）；可为 null
      */
@@ -624,9 +640,6 @@ public class ChatService {
         int idx = 1;
         for (TextSegment seg : usedSegments) {
             String text = seg.text();
-            if (text == null || text.isBlank()) {
-                continue;
-            }
             Double score = scoreMap != null ? scoreMap.get(seg) : null;
             Long docId = readDocId(seg);
             list.add(SourceSegment.builder()
@@ -717,14 +730,18 @@ public class ChatService {
      *
      * <p>兜底策略：若回答未标注任何编号（模型未遵循约束），则不过滤，返回全部片段，
      * 避免引用整体丢失，此时降级为"展示全部检索命中"的旧行为。</p>
+     *
+     * <p>幻觉兜底：若回答标注的编号全部不在片段范围内（模型编造编号），过滤结果为空，
+     * 同样降级返回全部候选片段，避免右侧参考来源整块空白。</p>
      */
     private List<SourceSegment> filterByCitations(List<SourceSegment> all, Set<Integer> citedIndexes) {
         if (citedIndexes == null || citedIndexes.isEmpty()) {
             return all;
         }
-        return all.stream()
+        List<SourceSegment> filtered = all.stream()
                 .filter(s -> s.getIndex() != null && citedIndexes.contains(s.getIndex()))
                 .collect(Collectors.toList());
+        return filtered.isEmpty() ? all : filtered;
     }
 
     /**
@@ -1057,13 +1074,71 @@ public class ChatService {
     /**
      * LLM 调用包装（手动计时，Spring AOP 不支持 private 方法拦截）
      */
-    private String callLLM(List<ChatMessage> messages) {
+    private String callLLM(List<ChatMessage> messages, String sessionId, Long userId, Long kbId) {
         long start = System.currentTimeMillis();
         log.info("LLM 调用 | 发送内容: {}", messages);
         ChatResponse response = chatModelProvider.chat().chat(messages);
 
-        log.info("[Timed] LLM 生成 | 耗时: {}ms", System.currentTimeMillis() - start);
-        return response.aiMessage().text();
+        long elapsed = System.currentTimeMillis() - start;
+        log.info("[Timed] LLM 生成 | 耗时: {}ms", elapsed);
+        String answer = response.aiMessage() == null ? null : response.aiMessage().text();
+        recordChatUsage(response, messages, answer, elapsed, sessionId, userId, kbId);
+        return answer;
+    }
+
+    /**
+     * 记录一次对话调用的 token 消耗。
+     *
+     * <p>优先使用模型返回的真实 usage；缺失（如供应商未回传）时按本地估算兜底，
+     * 并标记 {@code isEstimated=true}，避免看板把估算值当作账单值。</p>
+     */
+    private void recordChatUsage(ChatResponse response, List<ChatMessage> messages, String answer,
+                                 long latencyMs, String sessionId, Long userId, Long kbId) {
+        try {
+            ModelProfile profile = chatModelProvider.currentProfile(ModelBizType.CHAT);
+            TokenUsage usage = response == null ? null : response.tokenUsage();
+
+            int prompt;
+            int completion;
+            int total;
+            boolean estimated;
+            if (usage != null && usage.totalTokenCount() != null) {
+                prompt = usage.inputTokenCount() == null ? 0 : usage.inputTokenCount();
+                completion = usage.outputTokenCount() == null ? 0 : usage.outputTokenCount();
+                total = usage.totalTokenCount();
+                estimated = false;
+            } else {
+                prompt = estimateMessagesTokenCount(messages);
+                completion = answer == null ? 0 : tokenCountEstimator.estimateTokenCountInText(answer);
+                total = prompt + completion;
+                estimated = true;
+            }
+
+            String modelName = (response != null && response.modelName() != null)
+                    ? response.modelName()
+                    : (profile == null ? null : profile.getModelName());
+
+            tokenUsageRecorder.record(TokenUsageLog.builder()
+                    .bizType("CHAT")
+                    .provider(profile == null ? "BOOTSTRAP" : profile.getProvider().name())
+                    .modelName(modelName)
+                    .isCloud(profile == null || profile.getProvider() != ModelProviderType.OLLAMA)
+                    .isEstimated(estimated)
+                    .promptTokens(prompt)
+                    .completionTokens(completion)
+                    .totalTokens(total)
+                    .latencyMs(latencyMs)
+                    .success(true)
+                    .refId(sessionId)
+                    .kbId(kbId)
+                    .userId(userId == null ? null : userId.toString())
+                    .build());
+
+            log.info("Token 计量(CHAT): prompt={}, completion={}, total={}, estimated={}",
+                    prompt, completion, total, estimated);
+        } catch (Exception e) {
+            log.warn("Token 计量失败(CHAT): {}", e.getMessage());
+        }
     }
 
     private String buildPrompt(String context, String question) {

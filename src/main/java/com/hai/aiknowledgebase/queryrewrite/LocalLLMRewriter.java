@@ -17,7 +17,6 @@ import com.hai.aiknowledgebase.model.ModelBizType;
 import com.hai.aiknowledgebase.model.ModelProfile;
 import com.hai.aiknowledgebase.model.ModelProviderType;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
@@ -44,6 +43,11 @@ import java.util.concurrent.*;
  * <h2>保真度校验</h2>
  * 改写结果与原 query 的 embedding cosine similarity > threshold 时才采纳，
  * 否则回退到原 query，防止改写偏离原始意图。
+ *
+ * <h2>与 QueryRouter 的协作</h2>
+ * Router 已判定为 DIRECT 的查询根本不会进入这里（在 QueryRewriteService 层就短路返回）。
+ * 进入这里的查询，{@link QueryClassifier#isSelfContainedQuestion} 会做最后一道防线，
+ * 防止"本该被 Router 拦下却漏进来"的完整问句被小模型截断。
  */
 @Slf4j
 @Service
@@ -55,9 +59,9 @@ public class LocalLLMRewriter {
             只允许输出改写后的文本，不要包含任何多余字符。
 
             严格遵守以下三条铁律：
-            1. 【防吞词】：必须原封不动地保留原句中的所有名词（特别是并列的人或物）。例如原句是“A、B或者C”，改写后必须包含A、B、C，严禁只保留A。
-            2. 【禁拆分】：遇到用“和、与、或者”连接多个事物的单句（如“A和B的区别”除外），绝对不准拆分子查询，原样改写输出即可。
-            3. 【只拆对比】：只有当用户明确问“对比、区别、不同”时，才允许用 "|" 拆分。例如：“A和B的区别” → “A的特点 | B的特点 | A和B的区别对比”。
+            1. 【防吞词】：必须原封不动地保留原句中的所有名词（特别是并列的人或物）。例如原句是"A、B或者C"，改写后必须包含A、B、C，严禁只保留A。
+            2. 【禁拆分】：遇到用"和、与、或者"连接多个事物的单句（如"A和B的区别"除外），绝对不准拆分子查询，原样改写输出即可。
+            3. 【只拆对比】：只有当用户明确问"对比、区别、不同"时，才允许用 "|" 拆分。例如："A和B的区别" → "A的特点 | B的特点 | A和B的区别对比"。
 
             其他要求：
             - 不要超过 3 个子查询。
@@ -66,6 +70,8 @@ public class LocalLLMRewriter {
             """;
 
     private final ChatModelProvider chatModelProvider;
+
+    private final QueryClassifier classifier;
 
     private final EmbeddingModel embeddingModel;
     private final ThresholdsConfig thresholdsConfig;
@@ -81,7 +87,7 @@ public class LocalLLMRewriter {
     @Value("${query-rewrite.local-llm.enabled:false}")
     private boolean enabled;
 
-    /** 改写缓存：query → 改写结果 */
+    /** 改写缓存：query → 改写结果（仅首轮无历史场景写入） */
     private final Cache<String, QueryRewriteResult> cache = Caffeine.newBuilder()
             .maximumSize(2000)
             .expireAfterWrite(10, TimeUnit.MINUTES)
@@ -90,12 +96,14 @@ public class LocalLLMRewriter {
     /** 查询改写专用线程池，用于 LLM 调用的超时控制 */
     private final ThreadPoolTaskExecutor rewriteTaskExecutor;
 
-    public LocalLLMRewriter(EmbeddingModel embeddingModel,
+    public LocalLLMRewriter(QueryClassifier classifier,
+                               EmbeddingModel embeddingModel,
                                @Qualifier("rewriteTaskExecutor") ThreadPoolTaskExecutor rewriteTaskExecutor,
                                ThresholdsConfig thresholdsConfig,
                                ParamValueProvider paramValueProvider,
                                ChatModelProvider chatModelProvider,
                                TokenUsageRecorder tokenUsageRecorder) {
+        this.classifier = classifier;
         this.embeddingModel = embeddingModel;
         this.rewriteTaskExecutor = rewriteTaskExecutor;
         this.thresholdsConfig = thresholdsConfig;
@@ -139,8 +147,11 @@ public class LocalLLMRewriter {
             return fallback(query);
         }
 
-        // 1. 检查缓存（调参场景可绕过）
-        if (!bypassCache) {
+        // 当前改写模型的来源标签：本地(Ollama) / 云端(通义/DeepSeek等)，用于动态日志
+        String providerLabel = currentProviderLabel();
+
+        // 1. 检查缓存（仅首轮无历史场景；调参场景可绕过）
+        if (cacheable(history) && !bypassCache) {
             QueryRewriteResult cached = cache.getIfPresent(query);
             if (cached != null) {
                 log.debug("改写缓存命中: {} → {}", query, cached.getRewrittenQuery());
@@ -149,8 +160,9 @@ public class LocalLLMRewriter {
         }
 
         // 2. 完整问句直接使用原查询：小模型改写这类查询时容易截断题干，收益为负
-        if (isSelfContainedQuestion(query)) {
-            log.info("查询已是完整问句，跳过 LLM 改写: {}", query);
+        // 判定逻辑与 QueryRouter 共享 QueryClassifier，保证 Router 漏拦截时这里的行为一致
+        if (classifier.isSelfContainedQuestion(query)) {
+            log.info("查询已是完整问句，跳过改写: {}", query);
             QueryRewriteResult direct = QueryRewriteResult.builder()
                     .rewrittenQuery(query)
                     .subQueries(Collections.emptyList())
@@ -159,19 +171,26 @@ public class LocalLLMRewriter {
                     .confidence(1.0)
                     .path(RewritePath.NONE)
                     .build();
-            cache.put(query, direct);
+            if (cacheable(history)) {
+                cache.put(query, direct);
+            }
             return direct;
         }
 
         // 3. 构建改写 Prompt
         String prompt = buildPrompt(query, history);
 
-        // 4. 调用本地 LLM（带超时）
+        // 4. 调用改写模型（带超时）
         String rewritten;
         try {
             rewritten = callWithTimeout(prompt);
         } catch (Exception e) {
-            log.warn("本地 LLM 改写失败/超时，回退到原查询: {}", e.getMessage());
+            log.warn("{} 改写失败/超时，回退到原查询: {}", providerLabel, e.getMessage());
+            return fallback(query);
+        }
+        // 4.5 空响应防御：模型可能返回空文本，后续 parseSubQueries 会 NPE
+        if (rewritten == null || rewritten.isBlank()) {
+            log.warn("{} 返回空响应，回退到原查询: {}", providerLabel, query);
             return fallback(query);
         }
 
@@ -181,8 +200,8 @@ public class LocalLLMRewriter {
 
         // 5.5 回答式输出检测：小模型可能无视指令直接回答问题，而非改写
         if (isAnswerInsteadOfRewrite(rewritten, query)) {
-            log.warn("本地 LLM 未按要求改写(疑似直接回答)，回退到原查询: {} → {}",
-                    query, rewritten.substring(0, Math.min(80, rewritten.length())));
+            log.warn("{} 未按要求改写(疑似直接回答)，回退到原查询: {} → {}",
+                    providerLabel, query, rewritten.substring(0, Math.min(80, rewritten.length())));
             return fallback(query);
         }
 
@@ -204,7 +223,7 @@ public class LocalLLMRewriter {
             finalSubQueries = Collections.emptyList();
         }
 
-        // 6. 构建结果
+        // 7. 构建结果
         QueryRewriteResult result = QueryRewriteResult.builder()
                 .rewrittenQuery(rewritten)
                 .subQueries(finalSubQueries)
@@ -214,31 +233,39 @@ public class LocalLLMRewriter {
                 .path(RewritePath.LLM_REWRITE)
                 .build();
 
-        cache.put(query, result);
-        log.info("本地 LLM 改写: {} → {} (子查询: {}, 保真度: {})",
-                query, rewritten, finalSubQueries.size(), String.format("%.3f", fidelity));
+        if (cacheable(history)) {
+            cache.put(query, result);
+        }
+        log.info("{} 改写: {} → {} (子查询: {}, 保真度: {})",
+                providerLabel, query, rewritten, finalSubQueries.size(), String.format("%.3f", fidelity));
         return result;
     }
 
     // ==================== 私有方法 ====================
 
     /**
-     * 判断查询是否已是自洽的完整问句。
-     *
-     * <p>完整问句（尤其考题题干、带"哪些/如何"的长问句）改写收益低，
-     * 小模型反而容易截断题干，因此直接使用原查询。</p>
+     * 当前改写模型的来源标签，用于动态日志展示。
+     * <p>OLLAMA → "本地 OLLAMA"，其他（DASHSCOPE、DEEPSEEK 等）→ "云端 XXX"。</p>
      */
-    private boolean isSelfContainedQuestion(String query) {
-        if (query == null || query.length() < 20) {
-            return false;
+    private String currentProviderLabel() {
+        ModelProfile profile = chatModelProvider.currentProfile(ModelBizType.REWRITE);
+        if (profile == null) {
+            return "改写模型";
         }
-        // 明确要求对比/辨析的查询仍交给 LLM 拆分
-        if (query.contains("对比") || query.contains("区别") || query.contains("不同") || query.contains("差异")) {
-            return false;
-        }
-        return query.contains("哪些") || query.contains("什么") || query.contains("为什么")
-                || query.contains("如何") || query.contains("怎样") || query.contains("怎么")
-                || query.contains("是否") || query.contains("多少") || query.contains("请问");
+        return profile.getProvider() == ModelProviderType.OLLAMA
+                ? "本地 OLLAMA"
+                : "云端 " + profile.getProvider().name();
+    }
+
+    /**
+     * 是否允许读写改写缓存。
+     *
+     * <p>改写 Prompt 由「对话历史 + 查询」共同决定，而历史每轮都在变：
+     * 带历史时缓存命中率接近于零，且同一句查询在不同轮次可能命中别轮的改写结果。
+     * 因此只对首轮（无历史）场景缓存，此时结果与用户无关，可安全共享。</p>
+     */
+    private static boolean cacheable(List<String> history) {
+        return history == null || history.isEmpty();
     }
 
     private String buildPrompt(String query, List<String> history) {
@@ -271,7 +298,7 @@ public class LocalLLMRewriter {
             return future.get(timeoutMs, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
             future.cancel(true);
-            log.warn("本地 LLM 改写超时 ({}ms)", timeoutMs);
+            log.warn("{} 改写超时 ({}ms)", currentProviderLabel(), timeoutMs);
             throw new RuntimeException("改写超时", e);
         } catch (Exception e) {
             throw new RuntimeException("改写失败", e);
@@ -329,7 +356,6 @@ public class LocalLLMRewriter {
     private String postProcess(String rewritten, String original) {
         // 去除首尾空白和引号
         String result = rewritten.trim()
-//                .replaceAll("^[\"'""'']+|[\"'""'']+$", "")
                 .replaceAll("^[\"'\u201C\u201D\u2018\u2019]+|[\"'\u201C\u201D\u2018\u2019]+$", "")
                 .trim();
 

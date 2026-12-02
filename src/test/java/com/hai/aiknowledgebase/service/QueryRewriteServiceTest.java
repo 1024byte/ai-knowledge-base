@@ -350,15 +350,6 @@ class QueryRewriteServiceTest {
         @Test
         @DisplayName("DIRECT 策略应跳过改写")
         void directStrategySkipsRewrite() {
-            QueryRewriteResult l1Result = QueryRewriteResult.builder()
-                    .rewrittenQuery("测试查询")
-                    .expandKeywords(Collections.emptyList())
-                    .excludeKeywords(Collections.emptyList())
-                    .confidence(0.0)
-                    .path(RewritePath.NONE)
-                    .build();
-            when(l1RuleBasedTransformer.applyRuleRewrite(anyString())).thenReturn(l1Result);
-
             RewriteRequest request = RewriteRequest.builder()
                     .query("测试查询")
                     .strategy(RewriteStrategyEnum.DIRECT)
@@ -367,6 +358,8 @@ class QueryRewriteServiceTest {
             QueryRewriteResult result = queryRewriteService.rewrite(request);
 
             assertThat(result.getRewrittenQuery()).isEqualTo("测试查询");
+            assertThat(result.getPath()).isEqualTo(RewritePath.NONE);
+            assertThat(result.getStrategy()).isEqualTo(RewriteStrategyEnum.DIRECT);
         }
     }
 }

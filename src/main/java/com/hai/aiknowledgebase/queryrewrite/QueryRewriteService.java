@@ -22,14 +22,13 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
  * 查询改写服务（Query Rewrite Service）
  *
  * <h2>功能概述</h2>
- * 对用户输入的查询进行改写，输出改写后的查询文本、扩展关键词和排除关键词，
+ * 对用户输入的查询进行按需改写，输出改写后的查询文本、扩展关键词和排除关键词，
  * 供下游向量检索和 BM25 精确匹配使用。
  *
  * <h2>执行流程</h2>
@@ -38,10 +37,11 @@ import java.util.stream.Collectors;
  *   ├─ 0. 全局开关检查（enabled = false 则直接返回原始查询）
  *   ├─ 1. 空值检查
  *   ├─ 2. 查询纠错（编辑距离匹配词典，纠正错别字）
- *   ├─ 3. 指代消解（LLM 根据对话历史解析"它/这个"等指代词）
- *   ├─ 4. 本地 LLM 改写（优先路径，语义补全与同义词扩展）
- *   │   └─ 不可用时降级
- *   └─ 5. L1 规则改写（固定映射 + 同义词替换，降级路径）
+ *   ├─ 3. 路由判定（Router 自动选择策略，请求方可强制覆盖）
+ *   │   ├─ DIRECT       → 只纠错，直接返回
+ *   │   ├─ RESOLVE_ONLY → 纠错 + 指代消解，消解完直接返回
+ *   │   └─ SIMPLE_REWRITE → 纠错 + 消解 + LLM 改写 / L1 降级
+ *   └─ 4. 按策略分支执行
  * </pre>
  *
  * <h2>依赖组件</h2>
@@ -72,6 +72,9 @@ public class QueryRewriteService{
 
     /** 按需改写路由分类器：根据查询特征选择改写策略 */
     private final QueryRouter queryRouter;
+
+    /** 查询特征分类器：统一维护所有改写判定规则（含指代词、问句等） */
+    private final QueryClassifier classifier;
 
     /** 对话模型提供者：用于指代消解（支持运行时切换供应商） */
     private final ChatModelProvider chatModelProvider;
@@ -111,8 +114,8 @@ public class QueryRewriteService{
         }
 
         String query = request.getQuery();
-        RewriteStrategyEnum strategy = request.getStrategy();//获取改写策略
         List<CustomChatMessage> history = request.getTruncatedHistory();
+
         // Step 1: 空值检查
         if (query == null || query.isBlank()) {
             return QueryRewriteResult.builder()
@@ -124,12 +127,55 @@ public class QueryRewriteService{
                     .build();
         }
         String currentQuery = query.trim();
-        // Step 1: 纠错（保留 L1+L2 漏斗纠错，移除 L3 LLM 纠错避免重复调用）
+
+        // Step 2: 纠错（保留 L1+L2 漏斗纠错，移除 L3 LLM 纠错避免重复调用）
         currentQuery = queryCorrector.correct(currentQuery);
         log.debug("纠错后: {} → {}", query, currentQuery);
 
-        // Step 2: 指代消解（保留，需要对话历史）
-        if (history != null && !history.isEmpty() && needsCoreferenceResolution(currentQuery)) {
+        // Step 3: 路由 — 由 Router 判断这条查询需要多少改写
+        // 请求方显式传了 strategy 时优先尊重（评测/调参场景），否则 Router 自动判定
+        RewriteStrategyEnum strategy = request.getStrategy() != null
+                ? request.getStrategy()
+                : queryRouter.route(currentQuery, history);
+        log.debug("路由判定: strategy={}, query={}", strategy, currentQuery);
+
+        // Step 4: 按策略分支执行
+        if (strategy == RewriteStrategyEnum.DIRECT) {
+            // DIRECT: 短查询 / 无歧义实体名 — 只纠错，不消解不改写
+            log.debug("策略=DIRECT，跳过指代消解与 LLM 改写: {}", currentQuery);
+            return QueryRewriteResult.builder()
+                    .rewrittenQuery(currentQuery)
+                    .subQueries(Collections.emptyList())
+                    .expandKeywords(Collections.emptyList())
+                    .excludeKeywords(Collections.emptyList())
+                    .confidence(1.0)
+                    .path(RewritePath.NONE)
+                    .strategy(strategy)
+                    .build();
+        }
+
+        if (strategy == RewriteStrategyEnum.RESOLVE_ONLY) {
+            // RESOLVE_ONLY: 有历史 + 有指代词 — 纠错后做指代消解，消解完直接返回
+            String resolved = null;
+            if (history != null && !history.isEmpty() && classifier.containsPronouns(currentQuery)) {
+                resolved = resolveCoreference(currentQuery, history);
+            }
+            String finalQuery = (resolved != null && !resolved.isBlank()) ? resolved : currentQuery;
+            log.debug("策略=RESOLVE_ONLY，消解后直接返回: {} → {}", currentQuery, finalQuery);
+            return QueryRewriteResult.builder()
+                    .rewrittenQuery(finalQuery)
+                    .subQueries(Collections.emptyList())
+                    .expandKeywords(Collections.emptyList())
+                    .excludeKeywords(Collections.emptyList())
+                    .confidence(1.0)
+                    .path(RewritePath.NONE)
+                    .strategy(strategy)
+                    .build();
+        }
+
+        // SIMPLE_REWRITE: 其余情况 — 纠错 + 可选消解 + LLM 改写
+        // 先做指代消解（即使 Router 没标记 RESOLVE_ONLY，消解也很轻量且对多轮问答总是有益）
+        if (history != null && !history.isEmpty() && classifier.containsPronouns(currentQuery)) {
             String resolved = resolveCoreference(currentQuery, history);
             if (resolved != null && !resolved.isBlank()) {
                 currentQuery = resolved;
@@ -137,7 +183,6 @@ public class QueryRewriteService{
             }
         }
 
-        // Step 3: 本地 LLM 改写（替代 L1 规则 + L2 NLP）
         if (localLLMRewriter != null && localLLMRewriter.isAvailable()) {
             List<String> historyTexts = extractHistoryTexts(history);
             QueryRewriteResult llmResult = localLLMRewriter.rewrite(
@@ -145,7 +190,7 @@ public class QueryRewriteService{
             return enrichWithStrategy(llmResult, strategy);
         }
 
-        // Step 4: 降级 — 本地 LLM 不可用时，走 L1 固定映射（仅保留 fixed-mapping，不做同义词扩展）
+        // 降级 — 本地 LLM 不可用时，走 L1 固定映射
         log.info("本地 LLM 不可用，降级到 L1 固定映射");
         QueryRewriteResult l1Result = l1RuleBasedTransformer.applyRuleRewrite(currentQuery);
         return enrichWithStrategy(l1Result, strategy);
@@ -179,17 +224,8 @@ public class QueryRewriteService{
     }
 
     /**
-     * 判断查询是否需要指代消解
-     * <p>使用正则快速检测查询中是否包含中文指代词，
-     * 避免对无指代词的查询发起不必要的 LLM 调用。</p>
-     */
-    private boolean needsCoreferenceResolution(String query) {
-        return PRONOUN_PATTERN.matcher(query).find();
-    }
-
-    /**
      * 指代消解：调用 LLM 根据对话历史将指代词替换为具体实体
-     * <p>前置条件：调用方已通过 needsCoreferenceResolution 确认查询包含指代词。</p>
+     * <p>前置条件：调用方已通过 {@link QueryClassifier#containsPronouns} 确认查询包含指代词。</p>
      *
      * @param query   包含指代词的查询
      * @param history 对话历史
@@ -227,11 +263,6 @@ public class QueryRewriteService{
     }
 
     // ==================== 指代消解（Reference Resolution） ====================
-
-    /** 中文指代词正则：快速检测查询中是否包含指代词，避免不必要的 LLM 调用 */
-    private static final Pattern PRONOUN_PATTERN = Pattern.compile(
-            "它(?:们)?|这个|那个|上面|前面|这里|那里|这些|那些|该(?:文档|文件|系统|项目|功能|模块|方法|类|接口|服务|配置|组件)?|其(?:中)?|这(?:个|些)?|那(?:个|些)?"
-    );
 
     /**
      * 调用 LLM 进行指代消解

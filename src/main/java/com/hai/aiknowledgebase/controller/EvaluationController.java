@@ -79,6 +79,21 @@ public class EvaluationController {
         return Result.success(datasetService.addCasesBatch(id, request.getCases()));
     }
 
+    /**
+     * 从文档片段自动生成评测 Case。
+     *
+     * @param datasetId 目标评测集
+     * @param request   documentIds 可选（空=用该 KB 下全部已切片文档）；
+     *                  chunksPerDoc 默认 5（范围 1~20）；
+     *                  questionsPerChunk 默认 2（范围 1~3）
+     */
+    @PostMapping("/datasets/{id}/cases/generate")
+    public Result<Map<String, Object>> generateCases(@PathVariable Long id,
+                                                     @RequestBody GenerateRequest request) {
+        return Result.success(datasetService.generateFromDocuments(
+                id, request.documentIds(), request.chunksPerDoc(), request.questionsPerChunk()));
+    }
+
     @PutMapping("/datasets/{id}/cases/{caseId}")
     public Result<Void> updateCase(@PathVariable Long id, @PathVariable Long caseId,
                                    @RequestBody EvalCaseRequest request) {
@@ -184,5 +199,13 @@ public class EvaluationController {
 
     /** 创建与修改评测集共用的请求体；修改时忽略 kbId。 */
     public record DatasetRequest(Long kbId, String name, String description) {
+    }
+
+    /** 从文档片段自动生成 Case 的请求体。 */
+    public record GenerateRequest(
+            java.util.List<Long> documentIds,
+            Integer chunksPerDoc,
+            Integer questionsPerChunk
+    ) {
     }
 }

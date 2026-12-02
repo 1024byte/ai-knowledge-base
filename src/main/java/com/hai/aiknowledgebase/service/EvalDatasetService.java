@@ -12,12 +12,14 @@ import com.hai.aiknowledgebase.entity.EvalDataset;
 import com.hai.aiknowledgebase.entity.EvalRun;
 import com.hai.aiknowledgebase.entity.KnowledgeBase;
 import com.hai.aiknowledgebase.entity.KnowledgeDocument;
+import com.hai.aiknowledgebase.entity.KnowledgeDocumentChunk;
 import com.hai.aiknowledgebase.entity.User;
 import com.hai.aiknowledgebase.exception.BusinessException;
 import com.hai.aiknowledgebase.mapper.EvalCaseMapper;
 import com.hai.aiknowledgebase.mapper.EvalDatasetMapper;
 import com.hai.aiknowledgebase.mapper.EvalRunMapper;
 import com.hai.aiknowledgebase.mapper.KnowledgeBaseMapper;
+import com.hai.aiknowledgebase.mapper.KnowledgeDocumentChunkMapper;
 import com.hai.aiknowledgebase.mapper.KnowledgeDocumentMapper;
 import com.hai.aiknowledgebase.mapper.UserMapper;
 import com.hai.aiknowledgebase.mapper.handler.JsonbTypeHandler;
@@ -57,9 +59,11 @@ public class EvalDatasetService {
     private final EvalCaseMapper caseMapper;
     private final EvalRunMapper runMapper;
     private final KnowledgeDocumentMapper documentMapper;
+    private final KnowledgeDocumentChunkMapper chunkMapper;
     private final KnowledgeBaseMapper kbMapper;
     private final UserMapper userMapper;
     private final KbPermissionService kbPermissionService;
+    private final EvalCaseGenerator caseGenerator;
 
     private final ObjectMapper objectMapper = JsonbTypeHandler.mapper();
 
@@ -369,6 +373,110 @@ public class EvalDatasetService {
         } catch (IOException e) {
             throw new BusinessException(500, "导出失败: " + e.getMessage());
         }
+    }
+
+    // ==================== 自动生成 Case ====================
+
+    /**
+     * 从指定文档的片段自动生成评测 Case。
+     *
+     * <p>流程：选文档 → 按 chunksPerDoc 取样 → 每个 chunk 让模型反向问出 N 条问题 →
+     * 以 {@code relevantDocumentIds=[该文档]} 写入评测集。</p>
+     *
+     * @param datasetId        目标评测集（必须与文档归属同一知识库）
+     * @param documentIds      指定文档；空则用该 KB 下所有已切片文档
+     * @param chunksPerDoc     每个文档取多少个 chunk（默认 5）
+     * @param questionsPerChunk 每个 chunk 生成几条问题（1~3，默认 2）
+     * @return 生成统计
+     */
+    @Transactional
+    public Map<String, Object> generateFromDocuments(Long datasetId, List<Long> documentIds,
+                                                     Integer chunksPerDoc, Integer questionsPerChunk) {
+        EvalDataset dataset = requireDataset(datasetId);
+
+        int perDoc = chunksPerDoc == null ? 5 : Math.max(1, Math.min(20, chunksPerDoc));
+        int perChunk = questionsPerChunk == null ? 2 : Math.max(1, Math.min(3, questionsPerChunk));
+
+        // 确定文档范围
+        List<KnowledgeDocument> docs;
+        if (documentIds == null || documentIds.isEmpty()) {
+            docs = documentMapper.selectList(new LambdaQueryWrapper<KnowledgeDocument>()
+                    .eq(KnowledgeDocument::getKbId, dataset.getKbId())
+                    .eq(KnowledgeDocument::getIsDeleted, 0)
+                    .orderByDesc(KnowledgeDocument::getId));
+        } else {
+            docs = documentMapper.selectBatchIds(documentIds);
+            docs.removeIf(d -> !Objects.equals(d.getKbId(), dataset.getKbId())
+                    || (d.getIsDeleted() != null && d.getIsDeleted() == 1));
+            if (docs.isEmpty()) {
+                throw new BusinessException(400, "指定的文档不属于该评测集知识库或已删除");
+            }
+        }
+
+        int generated = 0;
+        int skippedDocs = 0;
+        int skippedChunks = 0;
+
+        for (KnowledgeDocument doc : docs) {
+            List<KnowledgeDocumentChunk> allChunks = chunkMapper.selectList(
+                    new LambdaQueryWrapper<KnowledgeDocumentChunk>()
+                            .eq(KnowledgeDocumentChunk::getDocumentId, doc.getId())
+                            .eq(KnowledgeDocumentChunk::getEnabled, true)
+                            .orderByAsc(KnowledgeDocumentChunk::getChunkIndex));
+            if (allChunks.isEmpty()) {
+                skippedDocs++;
+                continue;
+            }
+            // 均匀取样：避免只取头或只取尾
+            List<KnowledgeDocumentChunk> sampled = sampleChunks(allChunks, perDoc);
+            for (KnowledgeDocumentChunk chunk : sampled) {
+                List<String> questions = caseGenerator.generateQuestions(chunk, perChunk);
+                if (questions.isEmpty()) {
+                    skippedChunks++;
+                    continue;
+                }
+                for (String q : questions) {
+                    caseMapper.insert(EvalCase.builder()
+                            .datasetId(datasetId)
+                            .query(q)
+                            .relevantDocumentIds(List.of(doc.getId()))
+                            .tags(List.of("auto-generated"))
+                            .sortOrder(0)
+                            .createdAt(LocalDateTime.now())
+                            .isDeleted(0)
+                            .build());
+                    generated++;
+                }
+            }
+        }
+
+        refreshCaseCount(datasetId);
+        Map<String, Object> result = new HashMap<>();
+        result.put("generated", generated);
+        result.put("skippedDocs", skippedDocs);
+        result.put("skippedChunks", skippedChunks);
+        result.put("processedDocs", docs.size() - skippedDocs);
+        result.put("totalDocs", docs.size());
+        log.info("自动生成 Case 完成: datasetId={}, generated={}, skippedDocs={}, skippedChunks={}",
+                datasetId, generated, skippedDocs, skippedChunks);
+        return result;
+    }
+
+    /** 从全量 chunk 中均匀取样，保证覆盖文档各部分。 */
+    private List<KnowledgeDocumentChunk> sampleChunks(List<KnowledgeDocumentChunk> chunks, int count) {
+        if (chunks.size() <= count) {
+            return chunks;
+        }
+        List<KnowledgeDocumentChunk> result = new ArrayList<>();
+        int step = (chunks.size() - 1) / (count - 1);
+        for (int i = 0; i < count; i++) {
+            result.add(chunks.get(i * step));
+        }
+        // 保证最后一个也被覆盖
+        if (result.size() > 1 && result.get(result.size() - 1) != chunks.get(chunks.size() - 1)) {
+            result.set(result.size() - 1, chunks.get(chunks.size() - 1));
+        }
+        return result;
     }
 
     // ==================== 内部工具 ====================

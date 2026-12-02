@@ -101,8 +101,10 @@ public class FunnelQueryCorrector {
             future.cancel(true);
             log.warn("{} 纠错超时 ({}ms)，已取消后台任务", layer.getLayerName(), timeoutMs);
         } catch (Exception e) {
+            future.cancel(true);
             log.error("{} 纠错异常: {}", layer.getLayerName(), e.getMessage());
         }
+
         return null;
     }
 }

@@ -48,7 +48,7 @@ class QueryRewriteServiceTest {
     private L1RuleBasedTransformer l1RuleBasedTransformer;
 
     @Mock
-    private LocalLLMRewriter localLLMRewriter;
+    private LlmQueryRewriter llmQueryRewriter;
 
     @Mock
     private ParamValueProvider paramValueProvider;
@@ -59,13 +59,13 @@ class QueryRewriteServiceTest {
     @BeforeEach
     void setUp() {
         ReflectionTestUtils.setField(queryRewriteService, "enabled", true);
-        ReflectionTestUtils.setField(queryRewriteService, "localLLMRewriter", null);
+        ReflectionTestUtils.setField(queryRewriteService, "llmQueryRewriter", null);
 
         // 参数管理开关默认打开，跟随 yml 兜底值
         lenient().when(paramValueProvider.getBoolean(eq("queryRewrite.enabled"), anyBoolean())).thenReturn(true);
 
-        lenient().when(configLoader.getFixedMapping()).thenReturn(new HashMap<>());
-        lenient().when(configLoader.getFixedMappingConfidence()).thenReturn(new HashMap<>());
+        lenient().when(configLoader.getNormalizeRules()).thenReturn(List.of());
+        lenient().when(configLoader.getExpandRules()).thenReturn(List.of());
         lenient().when(configLoader.getSynonymDict()).thenReturn(new HashMap<>());
         lenient().when(configLoader.isStopWord(anyString())).thenReturn(false);
 
@@ -167,7 +167,7 @@ class QueryRewriteServiceTest {
         @Test
         @DisplayName("本地 LLM 可用时应优先使用 LLM 改写")
         void llmUsedWhenAvailable() {
-            ReflectionTestUtils.setField(queryRewriteService, "localLLMRewriter", localLLMRewriter);
+            ReflectionTestUtils.setField(queryRewriteService, "llmQueryRewriter", llmQueryRewriter);
 
             List<String> historyTexts = Arrays.asList("用户：什么是EmbeddingStore");
             QueryRewriteResult llmResult = QueryRewriteResult.builder()
@@ -178,8 +178,8 @@ class QueryRewriteServiceTest {
                     .path(RewritePath.LLM_REWRITE)
                     .build();
 
-            when(localLLMRewriter.isAvailable()).thenReturn(true);
-            when(localLLMRewriter.rewrite(anyString(), anyList(), anyBoolean())).thenReturn(llmResult);
+            when(llmQueryRewriter.isAvailable()).thenReturn(true);
+            when(llmQueryRewriter.rewrite(anyString(), anyList(), anyBoolean())).thenReturn(llmResult);
 
             RewriteRequest request = RewriteRequest.builder()
                     .query("它是什么")

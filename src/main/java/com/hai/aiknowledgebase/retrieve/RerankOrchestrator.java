@@ -3,8 +3,6 @@ package com.hai.aiknowledgebase.retrieve;
 import com.hai.aiknowledgebase.model.RerankResult;
 import com.hai.aiknowledgebase.model.Reranker;
 import com.hai.aiknowledgebase.service.ChineseTokenizerService;
-import com.hai.aiknowledgebase.service.ParamValueProvider;
-import dev.langchain4j.data.segment.TextSegment;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -22,8 +20,6 @@ import java.util.stream.Collectors;
  * <ul>
  *   <li>{@link #rerank}：调用 Cross-Encoder 精排并用精排分替换原始分</li>
  *   <li>{@link #filterByMinScore}：按分数阈值过滤，全部剔除时降级保留</li>
- *   <li>{@link #applyContentTypeWeighting}：按 content_type 权重降权（粗排结果）</li>
- *   <li>{@link #applyContentTypeWeightingToReranked}：按 content_type 权重降权（精排结果）</li>
  *   <li>{@link #filterByExcludeKeywords}：排除关键词分词精确匹配过滤</li>
  *   <li>{@link #reorderByRawScore}：跨库合并后按原始向量/BM25 分重排</li>
  * </ul>
@@ -35,9 +31,6 @@ public class RerankOrchestrator {
 
     /** 精排提供者（本地 ONNX / 云端 DashScope 按配置分发） */
     private final Reranker reranker;
-
-    /** 参数值读取器，按作用域动态读取 content_type 权重 */
-    private final ParamValueProvider paramValueProvider;
 
     /** 中文分词服务，用于排除关键词的词级精确匹配（避免子串误杀） */
     private final ChineseTokenizerService tokenizerService;
@@ -101,134 +94,6 @@ public class RerankOrchestrator {
         log.info("分数阈值过滤: {} -> {} 个片段 (阈值={})", beforeFilter, filtered.size(),
                 String.format("%.2f", minScore));
         return filtered;
-    }
-
-    /**
-     * <h3>根据 content_type 对片段降权</h3>
-     *
-     * <p>试卷/试题文档中，正文（PASSAGE）权重保持不变，题目（QUESTION）、
-     * 词汇表（VOCAB）、答案（ANSWER）的分数乘以折扣系数，确保检索时正文优先。</p>
-     *
-     * @param results 已排序的检索结果
-     * @param repKbId 参数作用域 kbId（当前版本调用方固定传 null，仅读全局）
-     * @return 降权后的结果列表
-     */
-    public List<RankedResult> applyContentTypeWeighting(List<RankedResult> results, Long repKbId) {
-        List<RankedResult> weighted = new ArrayList<>();
-        int passageCount = 0;
-        int nonPassageCount = 0;
-
-        for (RankedResult result : results) {
-            String contentType = getContentTypeOf(result.getSegment());
-
-            double weight = getContentTypeWeight(contentType, repKbId);
-            double newScore = result.getScore() * weight;
-
-            weighted.add(new RankedResult(result.getSegment(), newScore));
-
-            if ("passage".equals(contentType) || contentType == null) {
-                passageCount++;
-            } else {
-                nonPassageCount++;
-            }
-        }
-
-        // 按新分数重新排序
-        weighted.sort((a, b) -> Double.compare(b.getScore(), a.getScore()));
-
-        if (nonPassageCount > 0) {
-            log.info("content_type 降权: 正文/无标记={} 个, 非正文={} 个 (题目/词汇/答案)",
-                    passageCount, nonPassageCount);
-        }
-        return weighted;
-    }
-
-    /**
-     * <h3>对 Rerank 精排结果执行 content_type 降权</h3>
-     *
-     * <p>与 {@link #applyContentTypeWeighting} 逻辑一致，作用于 {@link RerankedResult} 列表：
-     * 按 content_type 权重乘以精排分数后降序重排，coarseRank（粗排位次）保持不变。</p>
-     *
-     * @param results 精排结果列表
-     * @param repKbId 参数作用域 kbId（当前版本调用方固定传 null，仅读全局）
-     */
-    public List<RerankedResult> applyContentTypeWeightingToReranked(List<RerankedResult> results, Long repKbId) {
-        if (results.isEmpty()) {
-            return results;
-        }
-        List<RerankedResult> weighted = new ArrayList<>();
-        int passageCount = 0;
-        int nonPassageCount = 0;
-
-        for (RerankedResult rr : results) {
-            String contentType = getContentTypeOf(rr.getSegment());
-            double weight = getContentTypeWeight(contentType, repKbId);
-            weighted.add(new RerankedResult(
-                    rr.getSegment(), rr.getRerankScore() * weight, rr.getCoarseRank()));
-
-            if ("passage".equalsIgnoreCase(contentType) || contentType == null) {
-                passageCount++;
-            } else {
-                nonPassageCount++;
-            }
-        }
-
-        // 按降权后的精排分数重新排序
-        weighted.sort((a, b) -> Double.compare(b.getRerankScore(), a.getRerankScore()));
-
-        if (nonPassageCount > 0) {
-            log.info("content_type 降权(精排后): 正文/无标记={} 个, 非正文={} 个 (题目/词汇/答案)",
-                    passageCount, nonPassageCount);
-        }
-        return weighted;
-    }
-
-    /**
-     * 获取 content_type 的分数权重系数（硬编码默认值，不读动态参数）。
-     * 供精排路径 fallback 使用，保持行为不变。
-     */
-    private double getContentTypeWeight(String contentType) {
-        if (contentType == null) {
-            return 1.0;  // 无标记，保持原分
-        }
-        return switch (contentType.toLowerCase()) {
-            case "passage" -> 1.0;
-            case "question" -> 0.3;
-            case "vocab" -> 0.3;
-            case "answer" -> 0.5;
-            case "mixed" -> 0.7;
-            default -> 1.0;
-        };
-    }
-
-    /**
-     * 获取 content_type 的分数权重系数（动态参数优先，硬编码兜底）。
-     *
-     * <p>按 contentType 映射到参数键 {@code contentType.{type}.weight}，以代表 kbId 读取：
-     * 优先 KB 级覆盖 → 回退全局 → 最后回退硬编码默认值。passage 与未知类型权重恒为 1.0，
-     * 不发起参数查询。</p>
-     *
-     * @param contentType 内容类型（不区分大小写）
-     * @param repKbId     代表知识库 ID（null 表示仅读全局）
-     */
-    private double getContentTypeWeight(String contentType, Long repKbId) {
-        double fallback = getContentTypeWeight(contentType);
-        if (fallback == 1.0) {
-            return 1.0;
-        }
-        return paramValueProvider.getDouble(
-                "contentType." + contentType.toLowerCase() + ".weight", repKbId, fallback);
-    }
-
-    /**
-     * 安全读取片段元数据中的 content_type（无标记时返回 null）。
-     */
-    private String getContentTypeOf(TextSegment segment) {
-        try {
-            return segment.metadata().getString("content_type");
-        } catch (Exception ignored) {
-            return null;
-        }
     }
 
     /**

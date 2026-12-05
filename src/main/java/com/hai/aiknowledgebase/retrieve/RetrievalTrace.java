@@ -7,8 +7,8 @@ import java.util.List;
  *
  * <p>承载向量 / BM25 / 融合 / 精排四路结果及其耗时，供召回测试映射到响应结构。
  * 各路的 {@code score} 口径：向量=余弦相似度(0~1)，BM25=归一化分数(0~1)，
- * 融合=RRF 累加分数（Rerank 关闭时经 content_type 降权），
- * 精排=Cross-Encoder 原始 logits 经 content_type 降权。</p>
+ * 融合=RRF 累加分数，
+ * 精排=Cross-Encoder 原始 logits。</p>
  */
 public class RetrievalTrace {
     private final List<RankedResult> vector;

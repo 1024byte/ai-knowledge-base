@@ -25,7 +25,7 @@ import java.util.List;
  * </ul>
  *
  * <p>所有特征判定（指代词、短查询、完整问句、对比标记词）统一委托给
- * {@link QueryClassifier}，避免 Router、RewriteService、LocalLLMRewriter 各自维护一份规则。</p>
+ * {@link QueryClassifier}，避免 Router、RewriteService、LlmQueryRewriter 各自维护一份规则。</p>
  */
 @Slf4j
 @Component

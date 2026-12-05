@@ -26,11 +26,12 @@ import java.util.*;
 import java.util.concurrent.*;
 
 /**
- * 本地轻量 LLM 查询改写器
+ * LLM 查询改写器
  *
  * <h2>职责</h2>
- * 使用本地 Ollama + Qwen2.5 小模型对用户查询进行改写，
- * 替代 L1 规则引擎（同义词扩展）+ L2 NLP 改写（意图识别+关键词扩展）。
+ * 调用模型配置中心中 {@code REWRITE} 类型的模型对用户查询进行改写，
+ * 模型既可以是本地 Ollama 小模型，也可以是云端模型（通义 / DeepSeek 等），
+ * 具体由 model_config 决定，因此本类不绑定部署形态。
  *
  * <h2>改写 Prompt 策略</h2>
  * <ul>
@@ -51,7 +52,7 @@ import java.util.concurrent.*;
  */
 @Slf4j
 @Service
-public class LocalLLMRewriter {
+public class LlmQueryRewriter {
 
     public static final String REWRITE_SYSTEM_PROMPT = """
             你是一个严谨的查询改写助手。你的任务是将用户查询改写为适合检索的短句。
@@ -98,7 +99,7 @@ public class LocalLLMRewriter {
     /** 查询改写专用线程池，用于 LLM 调用的超时控制 */
     private final ThreadPoolTaskExecutor rewriteTaskExecutor;
 
-    public LocalLLMRewriter(QueryClassifier classifier,
+    public LlmQueryRewriter(QueryClassifier classifier,
                                EmbeddingModel embeddingModel,
                                @Qualifier("rewriteTaskExecutor") ThreadPoolTaskExecutor rewriteTaskExecutor,
                                ThresholdsConfig thresholdsConfig,

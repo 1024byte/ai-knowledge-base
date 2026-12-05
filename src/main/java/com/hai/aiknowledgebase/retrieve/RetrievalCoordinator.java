@@ -13,7 +13,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -27,14 +26,14 @@ import java.util.stream.Collectors;
 /**
  * <h2>检索协调器</h2>
  *
- * <p>负责编排「混合检索 → 排除词过滤 → Rerank 精排 → 阈值过滤 → content_type 降权 → 父上下文扩展」
+ * <p>负责编排「混合检索 → 排除词过滤 → Rerank 精排 → 阈值过滤 → 父上下文扩展」
  * 的完整链路。父上下文扩展放在精排之后，避免 parent_text 过长被 Reranker 截断。
  * 底层检索原语与事后处理分别委托给独立组件：</p>
  * <ul>
  *   <li>{@link VectorRetriever}：向量语义检索</li>
  *   <li>{@link KeywordRetriever}：BM25 关键词检索</li>
  *   <li>{@link RankFusion}：RRF 融合（生产 / 召回测试两种去重键）</li>
- *   <li>{@link RerankOrchestrator}：精排、阈值过滤、排除词过滤、降权、跨库重排</li>
+ *   <li>{@link RerankOrchestrator}：精排、阈值过滤、排除词过滤、跨库重排</li>
  *   <li>{@link ChunkIndexManager}：BM25 索引与检索过滤集合的生命周期</li>
  * </ul>
  *
@@ -160,7 +159,7 @@ public class RetrievalCoordinator {
      * <h3>统一后处理</h3>
      *
      * <p>顺序固定为：排除关键词过滤 → Cross-Encoder Rerank → 最终重排序 →
-     * 分数阈值过滤 → content_type 降权 → 父上下文扩展。</p>
+     * 分数阈值过滤 → 父上下文扩展。</p>
      *
      * <p>父上下文扩展放在最后，避免 parent_text 过长被 Reranker 的 max-seq-length 截断，
      * 同时只扩展最终结果，减少 token 与耗时。</p>
@@ -218,11 +217,7 @@ public class RetrievalCoordinator {
         // ===== 阶段4：分数阈值过滤 =====
         allResults = rerankOrchestrator.filterByMinScore(allResults, rerankMinScore);
 
-        // ===== 阶段5：content_type 降权 =====
-        // 对非正文内容（题目、词汇表、答案）降低分数，确保正文优先
-        allResults = rerankOrchestrator.applyContentTypeWeighting(allResults, null);
-
-        // ===== 阶段6：父上下文扩展 =====
+        // ===== 阶段5：父上下文扩展 =====
         if (parentContextEnabled) {
             allResults = parentContextExpander.expand(allResults);
         } else {
@@ -559,7 +554,7 @@ public class RetrievalCoordinator {
      * <p>将向量 / BM25 单路检索、RRF 融合、Rerank 精排统一编排在本服务内，
      * 复用检索原语与精排能力，避免召回测试独立实现重复逻辑。</p>
      *
-     * <p>hybrid 的融合结果依次经过排除关键词过滤、精排（可选）、阈值过滤、content_type 降权，
+     * <p>hybrid 的融合结果依次经过排除关键词过滤、精排（可选）、阈值过滤，
      * 最后再做父上下文扩展（parent_text），保证 Reranker 看到的是原始命中 chunk。
      * 这样召回测试观测到的检索行为与智慧问答生产链路一致。开启 Rerank 时，
      * 该精排层同样可挂载在 vector / bm25 单路结果之后。</p>
@@ -667,9 +662,8 @@ public class RetrievalCoordinator {
                     query, vectorCandidates, rerankThreshold, rerankMaxDocs, rerankTimeoutMs);
             List<RankedResult> bm25Reranked = traceRerankToRanked(
                     query, bm25Candidates, rerankThreshold, rerankMaxDocs, rerankTimeoutMs);
-            fusion = rerankOrchestrator.applyContentTypeWeighting(
-                    rankFusion.fuseRanked(vectorReranked, bm25Reranked, retrieveTopK, rrfK), null);
-            // ===== 父上下文扩展：放在精排 / 融合 / 降权之后，只扩展最终结果 =====
+            fusion = rankFusion.fuseRanked(vectorReranked, bm25Reranked, retrieveTopK, rrfK);
+            // ===== 父上下文扩展：放在精排 / 融合之后，只扩展最终结果 =====
             if (parentContextEnabled) {
                 fusion = parentContextExpander.expand(fusion);
             }
@@ -682,27 +676,23 @@ public class RetrievalCoordinator {
             }
         } else if (enableRerank) {
             // 通用精排层：hybrid 精排 RRF 融合结果，vector / bm25 精排各自单路结果。
-            // 其余后处理阶段（父上下文扩展 / 排除词过滤 / content_type 降权）仍仅 hybrid 生效。
+            // 其余后处理阶段（父上下文扩展 / 排除词过滤）仍仅 hybrid 生效。
             List<RankedResult> rerankInput;
-            boolean applyWeighting;
             if (needVector && needBm25) {
                 rerankInput = fusion;
-                applyWeighting = true;
             } else if (needVector) {
                 rerankInput = vector;
-                applyWeighting = false;
             } else {
                 rerankInput = bm25;
-                applyWeighting = false;
             }
             rerankInput = limitRerankCandidates(rerankInput,
                     resolveRerankCandidateLimit(rerankCandidateCount, rerankMaxDocs), "召回测试");
             long start = System.currentTimeMillis();
-            rerank = traceRerank(query, rerankInput, rerankThreshold, applyWeighting,
+            rerank = traceRerank(query, rerankInput, rerankThreshold,
                     rerankMaxDocs, rerankTimeoutMs);
             rerankMs = System.currentTimeMillis() - start;
             rerankApplied = !rerankInput.isEmpty();
-            // ===== 父上下文扩展：hybrid 才生效，放在精排 / 阈值过滤 / 降权之后 =====
+            // ===== 父上下文扩展：hybrid 才生效，放在精排 / 阈值过滤之后 =====
             if (needVector && needBm25 && parentContextEnabled) {
                 rerank = parentContextExpander.expandReranked(rerank);
             }
@@ -711,9 +701,7 @@ public class RetrievalCoordinator {
         } else if (needVector && needBm25) {
             // ===== 跨库重排（对齐生产最终重排序）：Rerank 关闭时按原始向量相似度排序，避免用 RRF 分混排 =====
             fusion = rerankOrchestrator.reorderByRawScore(fusion);
-            // ===== content_type 降权（对齐生产阶段5）：Rerank 关闭时，融合结果即最终结果 =====
-            fusion = rerankOrchestrator.applyContentTypeWeighting(fusion, null);
-            // ===== 父上下文扩展：放在重排序 / 降权之后，只扩展最终结果 =====
+            // ===== 父上下文扩展：放在重排序之后，只扩展最终结果 =====
             if (parentContextEnabled) {
                 fusion = parentContextExpander.expand(fusion);
             }
@@ -765,7 +753,6 @@ public class RetrievalCoordinator {
 
     private List<RerankedResult> traceRerank(String query, List<RankedResult> candidates,
                                              double rerankThreshold,
-                                             boolean applyContentTypeWeighting,
                                              int maxDocs, long timeoutMs) {
         if (!reranker.isAvailable()) {
             log.error("召回测试-Rerank重排序失败: Reranker 不可用");
@@ -788,11 +775,7 @@ public class RetrievalCoordinator {
                 RankedResult base = candidates.get(rr.getIndex());
                 items.add(new RerankedResult(base.getSegment(), rr.getScore(), rr.getIndex() + 1));
             }
-            if (!applyContentTypeWeighting) {
-                return items;
-            }
-            // ===== content_type 降权（对齐生产阶段5）：非正文片段（题目/词汇/答案）降权后重排 =====
-            return rerankOrchestrator.applyContentTypeWeightingToReranked(items, null);
+            return items;
         } catch (BusinessException e) {
             throw e;
         } catch (Exception e) {

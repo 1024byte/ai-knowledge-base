@@ -50,7 +50,7 @@ import java.util.stream.Collectors;
  *   <li>{@link QueryRewriteConfigLoader}：词典配置加载器（同义词、固定映射、停用词）</li>
  *   <li>{@link QueryCorrector}：查询纠错服务</li>
  *   <li>{@link QueryRouter}：按需改写路由分类器</li>
- *   <li>{@link LocalLLMRewriter}：本地 LLM 改写器（可选注入）</li>
+ *   <li>{@link LlmQueryRewriter}：LLM 改写器（可选注入，模型来源由配置中心决定）</li>
  *   <li>{@link L1RuleBasedTransformer}：L1 规则改写转换器</li>
  * </ul>
  *
@@ -98,7 +98,7 @@ public class QueryRewriteService{
     private boolean enabled;
 
     @Autowired(required = false)
-    private LocalLLMRewriter localLLMRewriter;
+    private LlmQueryRewriter llmQueryRewriter;
 
     private final L1RuleBasedTransformer l1RuleBasedTransformer;
 
@@ -196,15 +196,15 @@ public class QueryRewriteService{
             }
         }
 
-        if (localLLMRewriter != null && localLLMRewriter.isAvailable()) {
+        if (llmQueryRewriter != null && llmQueryRewriter.isAvailable()) {
             List<String> historyTexts = extractHistoryTexts(history);
-            QueryRewriteResult llmResult = localLLMRewriter.rewrite(
+            QueryRewriteResult llmResult = llmQueryRewriter.rewrite(
                     currentQuery, historyTexts, Boolean.TRUE.equals(request.getBypassCache()));
             return enrichWithStrategy(llmResult, strategy, query);
         }
 
-        // 降级 — 本地 LLM 不可用时，走 L1 固定映射
-        log.info("本地 LLM 不可用，降级到 L1 固定映射");
+        // 降级 — 改写模型未配置或开关关闭时，走 L1 固定映射
+        log.info("改写模型不可用，降级到 L1 固定映射");
         QueryRewriteResult l1Result = l1RuleBasedTransformer.applyRuleRewrite(currentQuery);
         return enrichWithStrategy(l1Result, strategy, query);
     }
@@ -281,7 +281,7 @@ public class QueryRewriteService{
     }
 
     /**
-     * 将对话历史转换为文本列表，供本地 LLM 改写器使用
+     * 将对话历史转换为文本列表，供 LLM 改写器使用
      * <p>每条消息格式化为"角色：内容"，如"用户：什么是EmbeddingStore"</p>
      *
      * @param history 对话历史（可为 null 或空）

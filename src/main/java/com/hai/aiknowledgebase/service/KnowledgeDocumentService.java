@@ -2301,7 +2301,7 @@ public class KnowledgeDocumentService {
      *
      * <p>包含 source/document_id/chunk_index/kb_id/chunk_id 以及内容元数据
      * （content_type/parent_text/parent_start/parent_end），供检索层
-     * 父上下文扩展与 content_type 降权使用。</p>
+     * 父上下文扩展与检索结果元数据透传使用。</p>
      */
     private Metadata buildChunkMetadata(KnowledgeDocument doc, KnowledgeDocumentChunk chunk) {
         Metadata metadata = Metadata.from("source", doc.getFileName() != null ? doc.getFileName() : "document")

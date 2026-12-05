@@ -5,6 +5,7 @@ import com.hai.aiknowledgebase.dto.QueryRewriteResult;
 import com.hai.aiknowledgebase.dto.RewritePath;
 import com.hai.aiknowledgebase.model.ChatModelProvider;
 import com.hai.aiknowledgebase.service.ParamValueProvider;
+import com.hai.aiknowledgebase.service.PromptValueProvider;
 import com.hai.aiknowledgebase.service.TokenUsageRecorder;
 import dev.langchain4j.model.embedding.EmbeddingModel;
 import org.junit.jupiter.api.BeforeEach;
@@ -22,7 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
-class LocalLLMRewriterTest {
+class LlmQueryRewriterTest {
 
     @Mock
     private QueryClassifier classifier;
@@ -37,22 +38,24 @@ class LocalLLMRewriterTest {
     @Mock
     private ChatModelProvider chatModelProvider;
     @Mock
+    private PromptValueProvider promptValueProvider;
+    @Mock
     private TokenUsageRecorder tokenUsageRecorder;
 
-    private LocalLLMRewriter rewriter;
+    private LlmQueryRewriter rewriter;
 
     @BeforeEach
     void setUp() {
-        rewriter = new LocalLLMRewriter(
+        rewriter = new LlmQueryRewriter(
                 classifier, embeddingModel, rewriteTaskExecutor, thresholdsConfig,
-                paramValueProvider, chatModelProvider, tokenUsageRecorder);
+                paramValueProvider, promptValueProvider, chatModelProvider, tokenUsageRecorder);
     }
 
     @Test
     @DisplayName("子查询数量超限时不再把多个片段用 | 拼回主查询")
     void parseSubQueries_exceedsLimit_doesNotContainPipe() throws Exception {
         when(paramValueProvider.getInt("queryRewrite.maxSubQueries", 3)).thenReturn(2);
-        Method method = LocalLLMRewriter.class.getDeclaredMethod(
+        Method method = LlmQueryRewriter.class.getDeclaredMethod(
                 "parseSubQueries", String.class);
         method.setAccessible(true);
 
@@ -68,7 +71,7 @@ class LocalLLMRewriterTest {
     @Test
     @DisplayName("LLM 回退结果应标记 LLM_FALLBACK 并携带原因")
     void fallback_marksLlmFallbackWithReason() throws Exception {
-        Method method = LocalLLMRewriter.class.getDeclaredMethod(
+        Method method = LlmQueryRewriter.class.getDeclaredMethod(
                 "fallback", String.class, String.class);
         method.setAccessible(true);
 

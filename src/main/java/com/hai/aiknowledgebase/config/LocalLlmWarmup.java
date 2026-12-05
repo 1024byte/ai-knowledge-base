@@ -1,6 +1,6 @@
 package com.hai.aiknowledgebase.config;
 
-import com.hai.aiknowledgebase.queryrewrite.LocalLLMRewriter;
+import com.hai.aiknowledgebase.queryrewrite.LlmQueryRewriter;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.ollama.OllamaChatModel;
@@ -45,7 +45,7 @@ public class LocalLlmWarmup implements ApplicationRunner {
 
         try {
             warmupModel.chat(
-                    SystemMessage.from(LocalLLMRewriter.REWRITE_SYSTEM_PROMPT),
+                    SystemMessage.from(LlmQueryRewriter.REWRITE_SYSTEM_PROMPT),
                     UserMessage.from("预热")
             );
             log.info("本地 LLM 模型预热完成");

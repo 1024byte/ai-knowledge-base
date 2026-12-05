@@ -124,11 +124,7 @@ class L2NlpServicesTest {
             synonymDict.put("配置", List.of("设置", "参数"));
             synonymDict.put("薪资", List.of("工资", "薪酬"));
 
-            Map<String, String> fixedMapping = new HashMap<>();
-            fixedMapping.put("API", "API 接口");
-
             lenient().when(configLoader.getSynonymDict()).thenReturn(synonymDict);
-            lenient().when(configLoader.getFixedMapping()).thenReturn(fixedMapping);
             lenient().when(tokenizerService.tokenize(anyString(), anyBoolean())).thenAnswer(inv -> {
                 String text = inv.getArgument(0);
                 if (text == null) return Collections.emptyList();
@@ -139,6 +135,12 @@ class L2NlpServicesTest {
                 if (text.contains("API")) tokens.add("API");
                 if (text.contains("薪资")) tokens.add("薪资");
                 return tokens;
+            });
+
+            // QueryCorrector 已改为纯委托，这里模拟漏斗的纠错行为
+            lenient().when(funnelQueryCorrector.correct(anyString())).thenAnswer(inv -> {
+                String text = inv.getArgument(0);
+                return text.replace("配质", "配置");
             });
 
             corrector = new QueryCorrector(funnelQueryCorrector);

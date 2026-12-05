@@ -12,7 +12,7 @@ import org.springframework.context.annotation.Configuration;
 
 import java.time.Duration;
 
-import static com.hai.aiknowledgebase.queryrewrite.LocalLLMRewriter.REWRITE_SYSTEM_PROMPT;
+import static com.hai.aiknowledgebase.queryrewrite.LlmQueryRewriter.REWRITE_SYSTEM_PROMPT;
 
 /**
  * 本地轻量 LLM 配置（Ollama + Qwen2.5 小模型）

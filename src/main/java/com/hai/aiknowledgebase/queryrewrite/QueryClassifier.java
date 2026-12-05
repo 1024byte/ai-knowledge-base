@@ -12,7 +12,7 @@ import java.util.stream.Collectors;
 /**
  * 查询文本特征检测器
  *
- * <p>Router、RewriteService 和 LocalLLMRewriter 都需要判断"这条查询是不是完整问句 / 短查询 /
+ * <p>Router、RewriteService 和 LlmQueryRewriter 都需要判断"这条查询是不是完整问句 / 短查询 /
  * 含指代词"，这些判定规则集中在一处，避免两边各自维护一份逻辑出现漂移。</p>
  *
  * <p>所有判定规则均通过 {@link ParamValueProvider} 支持热更新，取不到时回退到代码内置默认值。

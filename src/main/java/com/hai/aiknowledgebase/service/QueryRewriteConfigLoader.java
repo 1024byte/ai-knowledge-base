@@ -24,8 +24,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * <ul>
  *   <li><b>同义词词典</b>（synonyms.json）：key → 同义词列表，
  *       用于 L1/L2 查询扩展，丰富搜索关键词</li>
- *   <li><b>固定映射</b>（fixed-mapping.json）：原始词 → 标准词 + 置信度，
- *       用于 L1 规则改写，将口语化表达映射为标准术语</li>
+ *   <li><b>固定映射</b>（fixed-mapping.json）：分两类规则 ——
+ *       {@code normalize}（原始词 → 标准词，替换）与 {@code expand}（原始词 → 追加串）</li>
  *   <li><b>停用词表</b>（stopwords.json）：中英文停用词，
  *       用于 L2 分词后过滤无意义词汇</li>
  * </ul>
@@ -71,6 +71,17 @@ import java.util.concurrent.atomic.AtomicReference;
 @Component
 public class QueryRewriteConfigLoader {
 
+    /**
+     * 固定映射规则。
+     *
+     * @param from       原始词，用于匹配
+     * @param to         {@code expand=false} 时为替换目标词；{@code expand=true} 时为追加串
+     * @param expand     true 表示命中后追加，false 表示命中后替换
+     * @param confidence 命中后的置信度（0.0~1.0）
+     */
+    public record MappingRule(String from, String to, boolean expand, double confidence) {
+    }
+
     @Value("${query-rewrite.config.synonyms-path:query-rewrite/synonyms.json}")
     private String synonymsPath;
 
@@ -84,8 +95,8 @@ public class QueryRewriteConfigLoader {
 
     // 线程安全的引用（Copy-on-Write 模式）
     private final AtomicReference<Map<String, List<String>>> synonymDict = new AtomicReference<>(new HashMap<>());
-    private final AtomicReference<Map<String, String>> fixedMapping = new AtomicReference<>(new HashMap<>());
-    private final AtomicReference<Map<String, Double>> fixedMappingConfidence = new AtomicReference<>(new HashMap<>());
+    private final AtomicReference<List<MappingRule>> normalizeRules = new AtomicReference<>(List.of());
+    private final AtomicReference<List<MappingRule>> expandRules = new AtomicReference<>(List.of());
     private final AtomicReference<Set<String>> stopWords = new AtomicReference<>(new HashSet<>());
 
     // 记录各配置文件最后修改时间，用于增量判断
@@ -113,32 +124,31 @@ public class QueryRewriteConfigLoader {
     }
 
     /**
-     * 获取固定映射
-     *
-     * <p>返回当前加载的固定映射数据快照，key 为原始词（from），value 为目标词（to）。
-     * 返回的 Map 不可修改。</p>
+     * 获取"归一化"规则（命中后替换为目标词）
      *
      * <h3>示例</h3>
      * <pre>{@code
-     * {"API网关": "API Gateway", "讲稿": "讲义", "专升本": "专升本 3500词"}
+     * [ MappingRule(from="讲稿", to="讲义", expand=false, confidence=0.95) ]
      * }</pre>
      *
-     * @return 不可修改的固定映射视图，永不返回 null
+     * @return 不可修改的规则快照，永不返回 null
      */
-    public Map<String, String> getFixedMapping() {
-        return Collections.unmodifiableMap(fixedMapping.get());
+    public List<MappingRule> getNormalizeRules() {
+        return List.copyOf(normalizeRules.get());
     }
 
     /**
-     * 获取固定映射的置信度配置
+     * 获取"追加"规则（命中后在原词后追加，不替换原词）
      *
-     * <p>key 为固定映射的原始词（from），value 为该条映射的置信度（0.0~1.0）。
-     * 返回的 Map 不可修改。</p>
+     * <h3>示例</h3>
+     * <pre>{@code
+     * [ MappingRule(from="API", to=" 接口", expand=true, confidence=0.90) ]
+     * }</pre>
      *
-     * @return 不可修改的置信度映射视图，永不返回 null
+     * @return 不可修改的规则快照，永不返回 null
      */
-    public Map<String, Double> getFixedMappingConfidence() {
-        return Collections.unmodifiableMap(fixedMappingConfidence.get());
+    public List<MappingRule> getExpandRules() {
+        return List.copyOf(expandRules.get());
     }
 
     /**
@@ -172,9 +182,14 @@ public class QueryRewriteConfigLoader {
                 }
             }
         }
-        Map<String, String> fixed = fixedMapping.get();
-        if (fixed != null) {
-            keys.addAll(fixed.keySet());
+        // 归一化规则：from 与 to 都是合法词，避免正确术语被纠错层误判
+        for (MappingRule rule : normalizeRules.get()) {
+            keys.add(rule.from());
+            keys.add(rule.to());
+        }
+        // 追加规则：from 是用户常用词，属合法词；追加串不是独立词，不加入
+        for (MappingRule rule : expandRules.get()) {
+            keys.add(rule.from());
         }
         return Collections.unmodifiableSet(keys);
     }
@@ -242,8 +257,8 @@ public class QueryRewriteConfigLoader {
         }
 
         if (anyLoaded) {
-            log.info("配置文件热加载完成（部分或全部）。当前状态：同义词[{}组]，映射[{}条]，停用词[{}个]",
-                    synonymDict.get().size(), fixedMapping.get().size(), stopWords.get().size());
+            log.info("配置文件热加载完成（部分或全部）。当前状态：同义词[{}组]，固定映射[{}条]，停用词[{}个]",
+                    synonymDict.get().size(), totalRuleCount(), stopWords.get().size());
         }
     }
 
@@ -328,8 +343,8 @@ public class QueryRewriteConfigLoader {
      * 加载固定映射配置
      *
      * <h3>处理逻辑</h3>
-     * 与 {@link #loadSynonyms()} 采用相同的三层容错策略，额外处理置信度映射。
-     * 固定映射同时更新两个数据结构：{@code fixedMapping} 和 {@code fixedMappingConfidence}。
+     * 与 {@link #loadSynonyms()} 采用相同的三层容错策略。
+     * 解析后分别更新 {@code normalizeRules} 与 {@code expandRules} 两个规则列表。
      *
      * @return true 表示新数据已生效（含兜底），false 表示保留旧数据
      */
@@ -339,29 +354,28 @@ public class QueryRewriteConfigLoader {
 
             // ✅ 情况一：文件读取成功
             if (result != null) {
-                fixedMapping.set(result.mapping);
-                fixedMappingConfidence.set(result.confidence);
+                normalizeRules.set(result.normalize);
+                expandRules.set(result.expand);
                 lastFixedMappingModify = getFileModifyTime(fixedMappingPath);
-                log.info("固定映射加载成功，共 {} 条", result.mapping.size());
-                return true;  // ✅ 修复：增加返回
+                log.info("固定映射加载成功，替换规则 {} 条，追加规则 {} 条",
+                        result.normalize.size(), result.expand.size());
+                return true;
             }
 
             // ❌ 情况二：文件不存在
-            if (fixedMapping.get().isEmpty()) {
-                fixedMapping.set(getFallbackFixedMapping());
-                fixedMappingConfidence.set(getFallbackFixedMappingConfidence());
+            if (isEmptyRules()) {
+                applyFallbackRules();
                 log.warn("固定映射文件缺失，首次启动使用硬编码兜底");
                 return true;
             } else {
-                log.error("固定映射文件突然消失！保留当前内存中的 {} 条旧数据", fixedMapping.get().size());
+                log.error("固定映射文件突然消失！保留当前内存中的 {} 条旧数据", totalRuleCount());
                 return false;
             }
 
         } catch (Exception e) {
             log.error("固定映射解析失败（JSON格式错误），保留当前内存数据", e);
-            if (fixedMapping.get().isEmpty()) {
-                fixedMapping.set(getFallbackFixedMapping());
-                fixedMappingConfidence.set(getFallbackFixedMappingConfidence());
+            if (isEmptyRules()) {
+                applyFallbackRules();
                 log.warn("首次启动且文件解析失败，使用硬编码兜底");
                 return true;
             }
@@ -473,23 +487,25 @@ public class QueryRewriteConfigLoader {
      * <h3>JSON 结构</h3>
      * <pre>{@code
      * {
-     *   "entries": [
-     *     { "enabled": true, "from": "API网关", "to": "API Gateway", "confidence": 0.95 },
-     *     { "enabled": false, "from": "disabled_example", "to": "xxx", "confidence": 0.8 }
+     *   "normalize": [
+     *     { "enabled": true, "from": "讲稿", "to": "讲义", "confidence": 0.95 }
+     *   ],
+     *   "expand": [
+     *     { "enabled": true, "from": "API", "append": " 接口", "confidence": 0.90 }
      *   ]
      * }
      * }</pre>
      *
      * <h3>字段说明</h3>
      * <ul>
-     *   <li><b>enabled</b>：是否启用该条映射，默认 true。设为 false 可临时禁用而不删除配置</li>
-     *   <li><b>from</b>：原始词，查询中匹配此词时触发替换</li>
-     *   <li><b>to</b>：目标词，替换为的标准表达</li>
+     *   <li><b>normalize</b>：命中后把 from 替换为 to，用于术语对齐</li>
+     *   <li><b>expand</b>：命中后在 from 之后追加 append，保留原词，用于补全限定词</li>
+     *   <li><b>enabled</b>：是否启用该条规则，默认 true</li>
      *   <li><b>confidence</b>：置信度，默认 0.95</li>
      * </ul>
      *
      * @param classpath classpath 下的文件路径
-     * @return 解析成功返回 FixedMappingResult（可能为空 Map），文件不存在返回 null，解析失败抛出异常
+     * @return 解析成功返回 FixedMappingResult（列表可能为空），文件不存在返回 null，解析失败抛出异常
      */
     private FixedMappingResult loadFixedMappingFromFile(String classpath) throws Exception {
         try (InputStream is = getClass().getClassLoader().getResourceAsStream(classpath)) {
@@ -499,22 +515,35 @@ public class QueryRewriteConfigLoader {
             }
 
             JsonNode root = objectMapper.readTree(is);
-            JsonNode entries = root.get("entries");
-            Map<String, String> mapping = new HashMap<>();
-            Map<String, Double> confidence = new HashMap<>();
-            if (entries != null && entries.isArray()) {
-                for (JsonNode entry : entries) {
-                    boolean enabled = entry.has("enabled") ? entry.get("enabled").asBoolean() : true;
-                    if (!enabled) continue;
-                    String from = entry.get("from").asText();
-                    String to = entry.get("to").asText();
-                    double conf = entry.has("confidence") ? entry.get("confidence").asDouble() : 0.95;
-                    mapping.put(from, to);
-                    confidence.put(from, conf);
-                }
+            if (root.get("normalize") == null && root.get("expand") == null && root.get("entries") != null) {
+                log.warn("固定映射配置仍为旧版 entries 结构，已不再生效，请迁移为 normalize / expand");
             }
-            return new FixedMappingResult(mapping, confidence);
+            List<MappingRule> normalize = parseRules(root.get("normalize"), false);
+            List<MappingRule> expand = parseRules(root.get("expand"), true);
+            return new FixedMappingResult(normalize, expand);
         }
+    }
+
+    /** 解析 normalize / expand 规则数组，跳过 enabled=false 与缺少必填字段的条目。 */
+    private List<MappingRule> parseRules(JsonNode array, boolean expand) {
+        List<MappingRule> rules = new ArrayList<>();
+        if (array == null || !array.isArray()) {
+            return rules;
+        }
+        for (JsonNode entry : array) {
+            boolean enabled = !entry.has("enabled") || entry.get("enabled").asBoolean();
+            if (!enabled) continue;
+
+            String from = entry.path("from").asText("").trim();
+            String to = expand ? entry.path("append").asText("") : entry.path("to").asText("");
+            if (from.isEmpty() || to.isBlank()) {
+                log.warn("固定映射条目缺少 from 或 {}，已跳过: {}", expand ? "append" : "to", entry);
+                continue;
+            }
+            double conf = entry.has("confidence") ? entry.get("confidence").asDouble() : 0.95;
+            rules.add(new MappingRule(from, to, expand, conf));
+        }
+        return rules;
     }
 
     /**
@@ -582,32 +611,25 @@ public class QueryRewriteConfigLoader {
     /**
      * 固定映射兜底数据
      *
-     * <p>当 fixed-mapping.json 文件缺失或解析失败且内存中无旧数据时使用。</p>
-     *
-     * @return 兜底固定映射（from → to）
+     * <p>当 fixed-mapping.json 文件缺失或解析失败且内存中无旧数据时使用。
+     * 与 JSON 中的 normalize / expand 两段保持一一对应。</p>
      */
-    private Map<String, String> getFallbackFixedMapping() {
-        Map<String, String> fallback = new HashMap<>();
-        fallback.put("专升本", "专升本 3500词");
-        fallback.put("讲稿", "讲义");
-        fallback.put("API", "API 接口");
-        return fallback;
+    private void applyFallbackRules() {
+        normalizeRules.set(List.of(
+                new MappingRule("讲稿", "讲义", false, 0.95)));
+        expandRules.set(List.of(
+                new MappingRule("专升本", " 3500词", true, 0.95),
+                new MappingRule("API", " 接口", true, 0.90)));
     }
 
-    /**
-     * 固定映射置信度兜底数据
-     *
-     * <p>与 {@link #getFallbackFixedMapping()} 配套使用，为每条兜底映射指定置信度。
-     * key 必须与固定映射的 from 字段一一对应。</p>
-     *
-     * @return 兜底置信度映射（from → confidence）
-     */
-    private Map<String, Double> getFallbackFixedMappingConfidence() {
-        Map<String, Double> fallback = new HashMap<>();
-        fallback.put("专升本", 0.95);
-        fallback.put("讲稿", 0.95);
-        fallback.put("API", 0.90);
-        return fallback;
+    /** 是否尚未加载到任何固定映射规则（用于区分“首次启动”与“热加载失败”）。 */
+    private boolean isEmptyRules() {
+        return normalizeRules.get().isEmpty() && expandRules.get().isEmpty();
+    }
+
+    /** 当前生效的固定映射规则总数，仅用于日志。 */
+    private int totalRuleCount() {
+        return normalizeRules.get().size() + expandRules.get().size();
     }
 
     /**
@@ -666,22 +688,22 @@ public class QueryRewriteConfigLoader {
     /**
      * 固定映射加载结果
      *
-     * <p>封装一次文件解析产生的两个关联数据结构，避免通过多个返回值或输出参数传递。</p>
+     * <p>封装一次文件解析产生的两类规则，避免通过多个返回值或输出参数传递。</p>
      *
      * <h3>字段</h3>
      * <ul>
-     *   <li><b>mapping</b>：原始词 → 目标词（from → to）</li>
-     *   <li><b>confidence</b>：原始词 → 置信度（from → confidence）</li>
+     *   <li><b>normalize</b>：替换类规则（from → to）</li>
+     *   <li><b>expand</b>：追加类规则（from → append）</li>
      * </ul>
-     * 两个 Map 的 key 集合始终一致（同一组 from 值）。
+     * 两个列表分别对应 JSON 的 normalize 与 expand 段。
      */
     private static class FixedMappingResult {
-        final Map<String, String> mapping;
-        final Map<String, Double> confidence;
+        final List<MappingRule> normalize;
+        final List<MappingRule> expand;
 
-        FixedMappingResult(Map<String, String> mapping, Map<String, Double> confidence) {
-            this.mapping = mapping;
-            this.confidence = confidence;
+        FixedMappingResult(List<MappingRule> normalize, List<MappingRule> expand) {
+            this.normalize = normalize;
+            this.expand = expand;
         }
     }
 }

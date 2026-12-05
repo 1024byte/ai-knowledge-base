@@ -116,14 +116,18 @@ public class RecallTestService {
         Long rewriteMs = null;
         String rewritePath = "NONE";
         double rewriteConfidence = 0.0;
+        boolean rewriteEffective = false;
+        String rewriteStrategy = null;
+        String rewriteFallbackReason = null;
         List<String> rewriteSubQueries = new ArrayList<>();
+        List<String> rewriteRetrievalQueries = new ArrayList<>();
         List<String> rewriteExcludeKeywords = new ArrayList<>();
         if (enableRewrite) {
             long rewriteStart = System.currentTimeMillis();
             // 调参场景绕过改写缓存，保证保真度阈值变更后可立即观测
             QueryRewriteResult rewriteResult = queryRewriteService.rewrite(RewriteRequest.builder()
                     .query(query)
-                    .strategy(RewriteStrategyEnum.SIMPLE_REWRITE)
+                    .strategy(recallRewriteStrategy())
                     .bypassCache(true)
                     .forceEnable(forceRewrite)
                     .build());
@@ -133,8 +137,14 @@ public class RecallTestService {
             }
             rewritePath = rewriteResult.getPath() != null ? rewriteResult.getPath().name() : "NONE";
             rewriteConfidence = rewriteResult.getConfidence();
+            rewriteEffective = rewriteResult.isEffectiveRewrite();
+            rewriteStrategy = rewriteResult.getStrategy() == null ? null : rewriteResult.getStrategy().name();
+            rewriteFallbackReason = rewriteResult.getFallbackReason();
             if (rewriteResult.getSubQueries() != null) {
                 rewriteSubQueries = new ArrayList<>(rewriteResult.getSubQueries());
+            }
+            if (rewriteResult.getRetrievalQueries() != null) {
+                rewriteRetrievalQueries = new ArrayList<>(rewriteResult.getRetrievalQueries());
             }
             if (rewriteResult.getExcludeKeywords() != null) {
                 rewriteExcludeKeywords = new ArrayList<>(rewriteResult.getExcludeKeywords());
@@ -154,69 +164,101 @@ public class RecallTestService {
                 ? new ArrayList<>()
                 : new ArrayList<>(new LinkedHashSet<>(tokenizerService.tokenize(searchQuery, true)));
 
-        // 3. 复用生产检索编排，一次性拿到向量/BM25/融合/精排四路观测结果
-        RetrievalTrace trace = retrievalCoordinator.retrieveWithTrace(
-                searchQuery, strategy, topK, threshold, kbIds, documentIds, rrfK, enableRerank, rerankThreshold,
-                excludeKeywords, candidateMultiplier, maxCandidates, topN, rerankStage, rerankMaxDocs);
+        // 3. 复用生产检索编排。多查询模式灰度开启时按生产 multi-query 链路取最终结果，
+        //    分路 trace 暂不展开，避免伪装不存在的向量/BM25 分路数据。
+        RetrievalTrace trace = null;
+        List<RankedResult> multiQueryResults = null;
+        boolean evalMultiQuery = paramValueProvider.getBoolean("queryRewrite.eval.multiQueryEnabled", false)
+                && paramValueProvider.getBoolean("queryRewrite.multiQueryEnabled", true)
+                && !rewriteSubQueries.isEmpty();
+        if (evalMultiQuery) {
+            multiQueryResults = retrievalCoordinator.retrieveSegmentsMultiQuery(
+                    searchQuery, rewriteSubQueries, topK, threshold,
+                    Collections.emptyList(), excludeKeywords, kbIds);
+            log.info("召回测试多查询检索: 主查询={}, 子查询数={}, 合并结果={}",
+                    searchQuery, rewriteSubQueries.size(),
+                    multiQueryResults == null ? 0 : multiQueryResults.size());
+        } else {
+            trace = retrievalCoordinator.retrieveWithTrace(
+                    searchQuery, strategy, topK, threshold, kbIds, documentIds, rrfK, enableRerank, rerankThreshold,
+                    excludeKeywords, candidateMultiplier, maxCandidates, topN, rerankStage, rerankMaxDocs);
+        }
 
         // 4. 数据补全：以片段主键为锚点反查 documentId / source / kbName
-        CompletionContext context = buildCompletionContext(trace);
-        List<RecallTestResponse.RecallResultItem> vectorItems = complete(trace.getVector(), context);
-        List<RecallTestResponse.RecallResultItem> bm25Items = complete(trace.getBm25(), context);
-        List<RecallTestResponse.RecallResultItem> fusionItems = completeFusion(trace, context);
-        // 精排的粗排基准：hybrid 为融合结果，单路为对应单路结果
-        List<RecallTestResponse.RecallResultItem> coarseItems = "vector".equals(strategy)
-                ? vectorItems
-                : ("bm25".equals(strategy) ? bm25Items : fusionItems);
-        List<RecallTestResponse.RecallResultItem> rerankItems = completeRerank(trace, context, coarseItems);
+        CompletionContext context = evalMultiQuery
+                ? buildCompletionContext(multiQueryResults)
+                : buildCompletionContext(trace);
+        List<RecallTestResponse.RecallResultItem> vectorItems = evalMultiQuery
+                ? new ArrayList<>() : complete(trace.getVector(), context);
+        List<RecallTestResponse.RecallResultItem> bm25Items = evalMultiQuery
+                ? new ArrayList<>() : complete(trace.getBm25(), context);
+        List<RecallTestResponse.RecallResultItem> fusionItems = evalMultiQuery
+                ? new ArrayList<>() : completeFusion(trace, context);
+        List<RecallTestResponse.RecallResultItem> coarseItems = evalMultiQuery
+                ? new ArrayList<>()
+                : ("vector".equals(strategy) ? vectorItems : ("bm25".equals(strategy) ? bm25Items : fusionItems));
+        List<RecallTestResponse.RecallResultItem> rerankItems = evalMultiQuery
+                ? new ArrayList<>() : completeRerank(trace, context, coarseItems);
 
         // 5. 统一最终结果与分数口径：final 指向实际生效的那一路
         List<RecallTestResponse.RecallResultItem> finalItems;
         String scoreType;
-        boolean rerankFuse = enableRerank && "hybrid".equals(strategy) && "rerank_fuse".equals(rerankStage);
-        if (rerankFuse) {
-            // 两路各自精排后再 RRF，最终排序依据仍是 RRF
-            finalItems = fusionItems;
-            scoreType = "rrf";
-        } else if (trace.isRerankApplied()) {
-            finalItems = rerankItems;
-            scoreType = "rerank_logits";
-        } else if ("hybrid".equals(strategy)) {
-            finalItems = fusionItems;
-            scoreType = "rrf";
-        } else if ("vector".equals(strategy)) {
-            finalItems = vectorItems;
-            scoreType = "cosine";
+        boolean rerankApplied = trace != null && trace.isRerankApplied();
+        if (evalMultiQuery) {
+            finalItems = complete(multiQueryResults, context);
+            scoreType = "multi_query";
         } else {
-            finalItems = bm25Items;
-            scoreType = "bm25_normalized";
+            boolean rerankFuse = enableRerank && "hybrid".equals(strategy) && "rerank_fuse".equals(rerankStage);
+            if (rerankFuse) {
+                finalItems = fusionItems;
+                scoreType = "rrf";
+            } else if (trace.isRerankApplied()) {
+                finalItems = rerankItems;
+                scoreType = "rerank_logits";
+            } else if ("hybrid".equals(strategy)) {
+                finalItems = fusionItems;
+                scoreType = "rrf";
+            } else if ("vector".equals(strategy)) {
+                finalItems = vectorItems;
+                scoreType = "cosine";
+            } else {
+                finalItems = bm25Items;
+                scoreType = "bm25_normalized";
+            }
         }
         if (finalItems.size() > topN) {
             finalItems = new ArrayList<>(finalItems.subList(0, Math.max(1, topN)));
         }
 
         long totalMs = System.currentTimeMillis() - totalStart;
+        int vectorSize = trace == null ? 0 : trace.getVector().size();
+        int bm25Size = trace == null ? 0 : trace.getBm25().size();
 
-        log.info("召回测试完成: query={}, 改写={}, 检索query={}, strategy={}, 向量命中={}, BM25命中={}, 融合={}, 重排={}, 精排生效={}, 分数口径={}, 改写耗时={}ms, 总耗时={}ms",
-                query, enableRewrite, searchQuery, strategy, trace.getVector().size(), trace.getBm25().size(),
-                fusionItems.size(), rerankItems.size(), trace.isRerankApplied(), scoreType, rewriteMs, totalMs);
+        log.info("召回测试完成: query={}, 改写={}, 检索query={}, strategy={}, multiQuery={}, 向量命中={}, BM25命中={}, 融合={}, 重排={}, 精排生效={}, 分数口径={}, 改写耗时={}ms, 总耗时={}ms",
+                query, enableRewrite, searchQuery, strategy, evalMultiQuery, vectorSize, bm25Size,
+                fusionItems.size(), rerankItems.size(), rerankApplied, scoreType, rewriteMs, totalMs);
 
         return RecallTestResponse.builder()
                 .query(query)
                 .strategy(strategy)
+                .originalQuery(query)
                 .rewrittenQuery(searchQuery)
                 .rewriteApplied(enableRewrite)
+                .rewriteEffective(rewriteEffective)
+                .rewriteStrategy(rewriteStrategy)
+                .fallbackReason(rewriteFallbackReason)
+                .retrievalQueries(rewriteRetrievalQueries)
                 .rewriteMs(rewriteMs)
                 .rewritePath(rewritePath)
                 .rewriteConfidence(rewriteConfidence)
                 .rewriteSubQueries(rewriteSubQueries)
                 .rewriteExcludeKeywords(rewriteExcludeKeywords)
                 .totalMs(totalMs)
-                .vectorMs(trace.getVectorMs())
-                .bm25Ms(trace.getBm25Ms())
-                .rerankMs(trace.getRerankMs())
-                .rerankApplied(trace.isRerankApplied())
-                .rerankMaxDocs(trace.getRerankMaxDocs())
+                .vectorMs(trace == null ? null : trace.getVectorMs())
+                .bm25Ms(trace == null ? null : trace.getBm25Ms())
+                .rerankMs(trace == null ? null : trace.getRerankMs())
+                .rerankApplied(rerankApplied)
+                .rerankMaxDocs(trace == null ? null : trace.getRerankMaxDocs())
                 .scoreType(scoreType)
                 .tokens(tokens)
                 .results(RecallTestResponse.Results.builder()
@@ -229,7 +271,25 @@ public class RecallTestService {
                 .build();
     }
 
+    /**
+     * 评测链路改写策略覆盖：默认交给 QueryRouter 自动判定；关闭自动路由时回退为强制 SIMPLE_REWRITE。
+     */
+    private RewriteStrategyEnum recallRewriteStrategy() {
+        boolean autoRoute = paramValueProvider.getBoolean("queryRewrite.router.autoRouteEnabled", true);
+        return autoRoute ? null : RewriteStrategyEnum.SIMPLE_REWRITE;
+    }
+
     // ==================== 数据补全 ====================
+
+    private CompletionContext buildCompletionContext(List<RankedResult> results) {
+        Set<Long> chunkIds = new HashSet<>();
+        if (results != null) {
+            for (RankedResult r : results) {
+                addChunkId(chunkIds, r.getSegment());
+            }
+        }
+        return buildCompletionContext(chunkIds);
+    }
 
     /**
      * 构建数据补全上下文：以片段主键为锚点，逐级反查「片段 → 文档 → 知识库」，
@@ -249,7 +309,10 @@ public class RecallTestService {
         for (RerankedResult rr : trace.getRerank()) {
             addChunkId(chunkIds, rr.getSegment());
         }
+        return buildCompletionContext(chunkIds);
+    }
 
+    private CompletionContext buildCompletionContext(Set<Long> chunkIds) {
         // 片段 → 文档
         Map<Long, Long> chunkToDocument = new HashMap<>();
         if (!chunkIds.isEmpty()) {

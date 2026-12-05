@@ -29,8 +29,20 @@ public class EvalMetricsSummary {
     private Long p50Ms;
     private Long p95Ms;
 
-    /** 执行了查询改写的 Case 占比 */
+    /** 执行了查询改写流程的 Case 占比 */
     private Double rewriteAppliedRate;
+
+    /** 实际发生有效改写的 Case 占比 */
+    private Double rewriteEffectiveRate;
+
+    /** LLM 改写回退到原始查询的 Case 占比 */
+    private Double rewriteFallbackRate;
+
+    /** 改写路径分布：NONE / L1_RULE / LLM_REWRITE / LLM_FALLBACK */
+    private Map<String, Double> rewritePathDistribution;
+
+    /** 改写策略分布：DIRECT / RESOLVE_ONLY / SIMPLE_REWRITE */
+    private Map<String, Double> rewriteStrategyDistribution;
 
     private Integer successCount;
     private Integer failedCount;

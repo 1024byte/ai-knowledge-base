@@ -47,6 +47,22 @@ public class RecallTestResponse {
     @Builder.Default
     private List<String> rewriteExcludeKeywords = new ArrayList<>();
 
+    /** 进入改写链路前的原始查询 */
+    private String originalQuery;
+
+    /** 命中的改写策略：DIRECT / RESOLVE_ONLY / SIMPLE_REWRITE */
+    private String rewriteStrategy;
+
+    /** 是否发生了实质性改写并影响了检索 query */
+    private Boolean rewriteEffective;
+
+    /** LLM 回退原因，未回退为 null */
+    private String fallbackReason;
+
+    /** 实际参与召回的查询列表：主查询在前，子查询在后 */
+    @Builder.Default
+    private List<String> retrievalQueries = new ArrayList<>();
+
     /** 总耗时（毫秒） */
     private Long totalMs;
 

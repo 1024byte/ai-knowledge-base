@@ -84,6 +84,8 @@ public class ChatService {
     private final KbPermissionService kbPermissionService;
     /** 参数值读取器，按作用域动态读取检索调优参数（retrieval.topK 等） */
     private final ParamValueProvider paramValueProvider;
+    /** Prompt 模板动态读取器（rag.system / rag.user 等，DB APPLIED 版本 > Java 硬编码 fallback） */
+    private final PromptValueProvider promptValueProvider;
     /** Token 消耗计量（系统看板数据源） */
     private final TokenUsageRecorder tokenUsageRecorder;
 
@@ -154,6 +156,7 @@ public class ChatService {
                        @Qualifier("chatTaskExecutor") ThreadPoolTaskExecutor chatTaskExecutor,
                        KbPermissionService kbPermissionService,
                        ParamValueProvider paramValueProvider,
+                       PromptValueProvider promptValueProvider,
                        TokenUsageRecorder tokenUsageRecorder) {
         this.chatModelProvider = chatModelProvider;
         this.embeddingStore = embeddingStore;
@@ -166,6 +169,7 @@ public class ChatService {
         this.chatTaskExecutor = chatTaskExecutor;
         this.kbPermissionService = kbPermissionService;
         this.paramValueProvider = paramValueProvider;
+        this.promptValueProvider = promptValueProvider;
         this.tokenUsageRecorder = tokenUsageRecorder;
     }
 
@@ -291,14 +295,13 @@ public class ChatService {
                 .query(question)
                 .truncatedHistory(truncatedHistory)
                 .sessionId(sessionId)
-                .strategy(RewriteStrategyEnum.SIMPLE_REWRITE)//默认策略为 SIMPLE_REWRITE
+                .strategy(rewriteStrategyOverride())//默认策略为 SIMPLE_REWRITE
                 .build();
         QueryRewriteResult rewriteResult = queryRewriteService.rewrite(rewriteRequest);
 
         String searchQuery = rewriteResult.getRewrittenQuery();//意图词
         List<String> expandKeywords = rewriteResult.getExpandKeywords();//扩展关键词
         List<String> excludeKeywords = rewriteResult.getExcludeKeywords();//排除关键词
-        String hypotheticAnswer = rewriteResult.getHypotheticAnswer(); //假设性答案
         List<String> subQueries = rewriteResult.getSubQueries(); //任务分解子查询
         log.info("查询改写 | 原始: {} | 改写: {} | 扩展词: {} | 排除词: {} | 子查询: {} | 置信度: {} | 路径: {} | 策略: {}",
                 question, searchQuery, expandKeywords, excludeKeywords,
@@ -344,7 +347,8 @@ public class ChatService {
         List<ChatMessage> historyMessages = truncateHistoryByTokenBudget(
                 chatMemory.messages(), historyBudget);
         List<ChatMessage> allMessages = new ArrayList<>();
-        allMessages.add(SystemMessage.from(SYSTEM_PROMPT));
+        String systemPrompt = promptValueProvider.getText("rag.system", SYSTEM_PROMPT);
+        allMessages.add(SystemMessage.from(systemPrompt));
         allMessages.addAll(historyMessages);
         allMessages.add(UserMessage.from(userPrompt));
 
@@ -413,7 +417,7 @@ public class ChatService {
                         .query(question)
                         .truncatedHistory(truncatedHistory)
                         .sessionId(sessionId)
-                        .strategy(RewriteStrategyEnum.SIMPLE_REWRITE)
+                        .strategy(rewriteStrategyOverride())
                         .build();
                 QueryRewriteResult rewriteResult = queryRewriteService.rewrite(rewriteRequest);
 
@@ -460,7 +464,8 @@ public class ChatService {
                 List<ChatMessage> historyMessages = truncateHistoryByTokenBudget(
                         chatMemory.messages(), historyBudget);
                 List<ChatMessage> allMessages = new ArrayList<>();
-                allMessages.add(SystemMessage.from(SYSTEM_PROMPT));
+                String systemPrompt = promptValueProvider.getText("rag.system", SYSTEM_PROMPT);
+                allMessages.add(SystemMessage.from(systemPrompt));
                 allMessages.addAll(historyMessages);
                 allMessages.add(UserMessage.from(userPrompt));
 
@@ -1167,85 +1172,18 @@ public class ChatService {
         }
     }
 
+    private static final String DEFAULT_USER_PROMPT_TEMPLATE = """
+            【参考资料】
+            {{context}}
+
+            【问题】{{question}}""";
+
     private String buildPrompt(String context, String question) {
-        return String.format("""
-                【参考资料】
-                %s
-
-                【问题】%s""", context, question);
-    }
-
-    // ==================== 检索质量检查 ====================
-
-    /** 检索质量最低分阈值，低于此分数视为质量不达标 */
-    private static final double MIN_RETRIEVAL_SCORE = 0.65;
-
-    /** 检索结果最小数量阈值 */
-    private static final int MIN_RETRIEVAL_COUNT = 3;
-
-    /**
-     * 检索质量检查：判断检索结果是否达标
-     *
-     * <p>不达标条件：</p>
-     * <ul>
-     *   <li>结果数 < 3 且最高分 < 0.65（有结果但质量差，HyDE 可救）</li>
-     *   <li>注意：空结果 ≠ 质量差，说明知识库无相关内容，不触发 HyDE 避免浪费 token</li>
-     * </ul>
-     */
-    private boolean isRetrievalQualityPoor(List<TextSegment> segments) {
-        if (segments == null || segments.isEmpty()) {
-            return false;
-        }
-        if (segments.size() < MIN_RETRIEVAL_COUNT && getTopScore(segments) < MIN_RETRIEVAL_SCORE) {
-            return true;
-        }
-        return false;
-    }
-
-    /**
-     * 获取检索结果中的最高相似度得分
-     */
-    private double getTopScore(List<TextSegment> segments) {
-        if (segments == null || segments.isEmpty()) {
-            return 0.0;
-        }
-        return segments.stream()
-                .mapToDouble(seg -> {
-                    try {
-                        return seg.metadata().getDouble("score");
-                    } catch (Exception e) {
-                        return 0.0;
-                    }
-                })
-                .max()
-                .orElse(0.0);
-    }
-
-    /**
-     * 生成 HyDE 假设性答案
-     *
-     * <p>当检索质量不达标时，让 LLM 生成一段假设性知识片段，
-     * 用此片段进行语义检索，找到真正相关的文档。</p>
-     */
-    private String generateHydeAnswer(String query) {
-        try {
-            String prompt = String.format("""
-                    请根据以下问题，假设你是一个知识库，生成一段简短的回答（100-200字）。
-                    即使你不确定，也请写出一个合理的假设性回答。
-                    这个回答将用于语义检索，而不是直接展示给用户。
-                    只返回回答内容，不要任何解释。
-
-                    问题：%s
-                    假设性回答：""", query);
-
-            return chatModelProvider.chat().chat(
-                    SystemMessage.from("你是一个知识库助手。根据问题生成一段假设性回答用于检索。"),
-                    UserMessage.from(prompt)
-            ).aiMessage().text();
-        } catch (Exception e) {
-            log.warn("HyDE 生成失败: {}", e.getMessage());
-            return null;
-        }
+        // 从 DB APPLIED 版本读取 rag.user 模板，取不到时回退硬编码 DEFAULT_USER_PROMPT_TEMPLATE。
+        // 使用 {{var}} 字面替换而非 String.format，避免模板含 % 时抛格式异常。
+        return promptValueProvider.getAndRender("rag.user", DEFAULT_USER_PROMPT_TEMPLATE,
+                Map.of("context", context == null ? "" : context,
+                        "question", question == null ? "" : question));
     }
 
     // ==================== Token 预算控制方法 ====================
@@ -1268,6 +1206,14 @@ public class ChatService {
             result.add(segments.get(i));
         }
         return result;
+    }
+
+    /**
+     * 生产链路改写策略覆盖：默认交给 QueryRouter 自动判定；关闭自动路由时回退为强制 SIMPLE_REWRITE。
+     */
+    private RewriteStrategyEnum rewriteStrategyOverride() {
+        boolean autoRoute = paramValueProvider.getBoolean("queryRewrite.router.autoRouteEnabled", true);
+        return autoRoute ? null : RewriteStrategyEnum.SIMPLE_REWRITE;
     }
 
     /**

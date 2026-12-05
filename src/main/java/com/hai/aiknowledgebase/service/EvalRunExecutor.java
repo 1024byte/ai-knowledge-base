@@ -19,6 +19,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -93,6 +94,10 @@ public class EvalRunExecutor {
             List<EvalMetricsCalculator.CaseMetrics> successfulMetrics = new ArrayList<>();
             List<Long> successfulTimes = new ArrayList<>();
             long rewriteAppliedCount = 0;
+            long rewriteEffectiveCount = 0;
+            long rewriteFallbackCount = 0;
+            Map<String, Integer> rewritePathDistribution = new HashMap<>();
+            Map<String, Integer> rewriteStrategyDistribution = new HashMap<>();
             int successCount = 0;
             int failedCount = 0;
             int progress = 0;
@@ -132,6 +137,18 @@ public class EvalRunExecutor {
                     if (Boolean.TRUE.equals(response.getRewriteApplied())) {
                         rewriteAppliedCount++;
                     }
+                    if (Boolean.TRUE.equals(response.getRewriteEffective())) {
+                        rewriteEffectiveCount++;
+                    }
+                    if ("LLM_FALLBACK".equals(response.getRewritePath())) {
+                        rewriteFallbackCount++;
+                    }
+                    if (response.getRewritePath() != null) {
+                        rewritePathDistribution.merge(response.getRewritePath(), 1, Integer::sum);
+                    }
+                    if (response.getRewriteStrategy() != null) {
+                        rewriteStrategyDistribution.merge(response.getRewriteStrategy(), 1, Integer::sum);
+                    }
                     successCount++;
                 } catch (Exception e) {
                     log.warn("评测 Case 失败: runId={}, caseId={}", runId, evalCase.getId(), e);
@@ -152,7 +169,9 @@ public class EvalRunExecutor {
             }
 
             EvalMetricsSummary summary = EvalMetricsCalculator.aggregate(
-                    successfulMetrics, successfulTimes, rewriteAppliedCount, failedCount);
+                    successfulMetrics, successfulTimes, rewriteAppliedCount,
+                    rewriteEffectiveCount, rewriteFallbackCount,
+                    rewritePathDistribution, rewriteStrategyDistribution, failedCount);
             boolean canceled = isCanceled(runId, cancelFlag);
             LocalDateTime finishedAt = LocalDateTime.now();
             EvalRun finished = new EvalRun();

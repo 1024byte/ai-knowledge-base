@@ -54,10 +54,6 @@ public class ThresholdsConfig {
     public static class QueryRewrite {
         /** 改写保真度阈值（cosine similarity），改写后向量与原查询相似度低于此值时丢弃改写结果 */
         private double fidelity = 0.75;
-        /** L1 规则改写置信度阈值 */
-        private double l1Confidence = 0.85;
-        /** L2 规则改写置信度阈值 */
-        private double l2Confidence = 0.80;
     }
 
     @Data

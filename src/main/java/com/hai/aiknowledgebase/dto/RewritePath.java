@@ -9,5 +9,7 @@ public enum RewritePath {
     /** L1 规则改写（固定映射 + 同义词替换） */
     L1_RULE,
     /** 本地 LLM 改写 */
-    LLM_REWRITE
+    LLM_REWRITE,
+    /** LLM 链路失败或校验未通过，回退原始查询 */
+    LLM_FALLBACK
 }

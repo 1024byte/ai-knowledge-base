@@ -22,7 +22,7 @@ public class CorrectionResult {
     /** 置信度 0.0~1.0 */
     private double confidence;
 
-    /** 纠错层标识（L1/L2/L3） */
+    /** 纠错层标识（L1/L2） */
     private String layer;
 
     /** 是否发生了纠错 */

@@ -430,7 +430,8 @@ public class EvalDatasetService {
             // 均匀取样：避免只取头或只取尾
             List<KnowledgeDocumentChunk> sampled = sampleChunks(allChunks, perDoc);
             for (KnowledgeDocumentChunk chunk : sampled) {
-                List<String> questions = caseGenerator.generateQuestions(chunk, perChunk);
+                List<String> questions = caseGenerator.generateQuestions(
+                        chunk, perChunk, dataset.getKbId(), String.valueOf(datasetId));
                 if (questions.isEmpty()) {
                     skippedChunks++;
                     continue;

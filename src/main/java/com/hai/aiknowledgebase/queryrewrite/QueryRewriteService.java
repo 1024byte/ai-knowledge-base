@@ -5,6 +5,7 @@ import com.hai.aiknowledgebase.config.ThresholdsConfig;
 import com.hai.aiknowledgebase.dto.*;
 import com.hai.aiknowledgebase.entity.TokenUsageLog;
 import com.hai.aiknowledgebase.service.ParamValueProvider;
+import com.hai.aiknowledgebase.service.PromptValueProvider;
 import com.hai.aiknowledgebase.service.QueryRewriteConfigLoader;
 import com.hai.aiknowledgebase.service.TokenUsageRecorder;
 import dev.langchain4j.data.message.SystemMessage;
@@ -86,6 +87,9 @@ public class QueryRewriteService{
     /** 参数值读取器：查询改写开关支持参数管理热更 */
     private final ParamValueProvider paramValueProvider;
 
+    /** Prompt 模板动态读取器：coref.* 支持页面热更 */
+    private final PromptValueProvider promptValueProvider;
+
     /** Token 消耗计量（系统看板数据源） */
     private final TokenUsageRecorder tokenUsageRecorder;
 
@@ -97,6 +101,28 @@ public class QueryRewriteService{
     private LocalLLMRewriter localLLMRewriter;
 
     private final L1RuleBasedTransformer l1RuleBasedTransformer;
+
+    // ==================== 指代消解 Prompt 默认值（DB 未配置时兜底） ====================
+
+    /** 指代消解系统提示词默认值 */
+    private static final String DEFAULT_COREF_SYSTEM_PROMPT =
+            "你是一个指代消解助手。只返回消解后的查询文本，不要任何解释。";
+
+    /** 指代消解用户消息模板默认值（占位符 {{history}} / {{query}}） */
+    private static final String DEFAULT_COREF_USER_TEMPLATE = """
+            根据对话历史，将用户最新查询中的指代词（如"它"、"这个"、"那个"、"上面"、"该文档"等）替换为具体的事物名称。
+
+            规则：
+            1. 如果查询中没有指代词，原样返回。
+            2. 如果查询中有指代词，根据对话上下文替换为明确的实体。
+            3. 只替换指代词，不要改动查询的其他部分。
+            4. 如果无法确定指代目标，原样返回查询。
+            5. 只返回消解后的查询文本，不要任何解释、前缀或标点。
+
+            对话历史：
+            {{history}}
+            最新用户查询：{{query}}
+            消解后查询：""";
 
 
     // ==================== 主入口 ====================
@@ -119,16 +145,19 @@ public class QueryRewriteService{
         // Step 1: 空值检查
         if (query == null || query.isBlank()) {
             return QueryRewriteResult.builder()
+                    .originalQuery("")
                     .rewrittenQuery("")
+                    .retrievalQueries(List.of(""))
                     .expandKeywords(Collections.emptyList())
                     .excludeKeywords(Collections.emptyList())
                     .confidence(0.0)
                     .path(RewritePath.L1_RULE)
+                    .effectiveRewrite(false)
                     .build();
         }
         String currentQuery = query.trim();
 
-        // Step 2: 纠错（保留 L1+L2 漏斗纠错，移除 L3 LLM 纠错避免重复调用）
+        // Step 2: L1 词典 + L2 拼音/编辑距离纠错
         currentQuery = queryCorrector.correct(currentQuery);
         log.debug("纠错后: {} → {}", query, currentQuery);
 
@@ -143,15 +172,7 @@ public class QueryRewriteService{
         if (strategy == RewriteStrategyEnum.DIRECT) {
             // DIRECT: 短查询 / 无歧义实体名 — 只纠错，不消解不改写
             log.debug("策略=DIRECT，跳过指代消解与 LLM 改写: {}", currentQuery);
-            return QueryRewriteResult.builder()
-                    .rewrittenQuery(currentQuery)
-                    .subQueries(Collections.emptyList())
-                    .expandKeywords(Collections.emptyList())
-                    .excludeKeywords(Collections.emptyList())
-                    .confidence(1.0)
-                    .path(RewritePath.NONE)
-                    .strategy(strategy)
-                    .build();
+            return noneResult(query, currentQuery, strategy);
         }
 
         if (strategy == RewriteStrategyEnum.RESOLVE_ONLY) {
@@ -162,15 +183,7 @@ public class QueryRewriteService{
             }
             String finalQuery = (resolved != null && !resolved.isBlank()) ? resolved : currentQuery;
             log.debug("策略=RESOLVE_ONLY，消解后直接返回: {} → {}", currentQuery, finalQuery);
-            return QueryRewriteResult.builder()
-                    .rewrittenQuery(finalQuery)
-                    .subQueries(Collections.emptyList())
-                    .expandKeywords(Collections.emptyList())
-                    .excludeKeywords(Collections.emptyList())
-                    .confidence(1.0)
-                    .path(RewritePath.NONE)
-                    .strategy(strategy)
-                    .build();
+            return noneResult(query, finalQuery, strategy);
         }
 
         // SIMPLE_REWRITE: 其余情况 — 纠错 + 可选消解 + LLM 改写
@@ -187,13 +200,13 @@ public class QueryRewriteService{
             List<String> historyTexts = extractHistoryTexts(history);
             QueryRewriteResult llmResult = localLLMRewriter.rewrite(
                     currentQuery, historyTexts, Boolean.TRUE.equals(request.getBypassCache()));
-            return enrichWithStrategy(llmResult, strategy);
+            return enrichWithStrategy(llmResult, strategy, query);
         }
 
         // 降级 — 本地 LLM 不可用时，走 L1 固定映射
         log.info("本地 LLM 不可用，降级到 L1 固定映射");
         QueryRewriteResult l1Result = l1RuleBasedTransformer.applyRuleRewrite(currentQuery);
-        return enrichWithStrategy(l1Result, strategy);
+        return enrichWithStrategy(l1Result, strategy, query);
     }
 
     /**
@@ -201,25 +214,49 @@ public class QueryRewriteService{
      *
      * <p>DIRECT 策略直接返回原始查询，其他策略保留改写结果并标记策略。</p>
      */
-    private QueryRewriteResult enrichWithStrategy(QueryRewriteResult result, RewriteStrategyEnum strategy) {
+    private QueryRewriteResult enrichWithStrategy(QueryRewriteResult result, RewriteStrategyEnum strategy,
+                                                  String originalQuery) {
         if (strategy == RewriteStrategyEnum.DIRECT) {
-            return QueryRewriteResult.builder()
-                    .rewrittenQuery(result.getRewrittenQuery())
-                    .expandKeywords(Collections.emptyList())
-                    .excludeKeywords(Collections.emptyList())
-                    .confidence(0.0)
-                    .path(RewritePath.NONE)
-                    .strategy(strategy)
-                    .build();
+            return noneResult(originalQuery, result.getRewrittenQuery(), strategy);
         }
+        List<String> subQueries = result.getSubQueries() == null ? Collections.emptyList() : result.getSubQueries();
+        List<String> retrievalQueries = result.getRetrievalQueries();
+        if (retrievalQueries == null || retrievalQueries.isEmpty()) {
+            retrievalQueries = new ArrayList<>();
+            retrievalQueries.add(result.getRewrittenQuery());
+            retrievalQueries.addAll(subQueries);
+        }
+        boolean effectiveRewrite = result.isEffectiveRewrite()
+                || !Objects.equals(originalQuery, result.getRewrittenQuery())
+                || !subQueries.isEmpty();
         return QueryRewriteResult.builder()
+                .originalQuery(originalQuery)
                 .rewrittenQuery(result.getRewrittenQuery())
-                .subQueries(result.getSubQueries())
+                .subQueries(subQueries)
+                .retrievalQueries(retrievalQueries)
                 .expandKeywords(result.getExpandKeywords())
                 .excludeKeywords(result.getExcludeKeywords())
                 .confidence(result.getConfidence())
                 .path(result.getPath())
+                .fallbackReason(result.getFallbackReason())
+                .effectiveRewrite(effectiveRewrite)
                 .strategy(strategy)
+                .build();
+    }
+
+    private QueryRewriteResult noneResult(String originalQuery, String currentQuery, RewriteStrategyEnum strategy) {
+        String safeCurrent = currentQuery == null ? "" : currentQuery;
+        return QueryRewriteResult.builder()
+                .originalQuery(originalQuery)
+                .rewrittenQuery(safeCurrent)
+                .subQueries(Collections.emptyList())
+                .retrievalQueries(List.of(safeCurrent))
+                .expandKeywords(Collections.emptyList())
+                .excludeKeywords(Collections.emptyList())
+                .confidence(1.0)
+                .path(RewritePath.NONE)
+                .strategy(strategy)
+                .effectiveRewrite(!Objects.equals(originalQuery, safeCurrent))
                 .build();
     }
 
@@ -281,26 +318,17 @@ public class QueryRewriteService{
             historyText.append(roleLabel).append("：").append(msg.getContent()).append("\n");
         }
 
-        String prompt = String.format("""
-                根据对话历史，将用户最新查询中的指代词（如"它"、"这个"、"那个"、"上面"、"该文档"等）替换为具体的事物名称。
-
-                规则：
-                1. 如果查询中没有指代词，原样返回。
-                2. 如果查询中有指代词，根据对话上下文替换为明确的实体。
-                3. 只替换指代词，不要改动查询的其他部分。
-                4. 如果无法确定指代目标，原样返回查询。
-                5. 只返回消解后的查询文本，不要任何解释、前缀或标点。
-
-                对话历史：
-                %s
-                最新用户查询：%s
-                消解后查询：""", historyText, query);
+        // Prompt 由 DB 的 coref.system / coref.user 模板驱动，支持页面热更；取不到时回退硬编码默认值
+        String systemPrompt = promptValueProvider.getText("coref.system", DEFAULT_COREF_SYSTEM_PROMPT);
+        String userPrompt = promptValueProvider.getAndRender("coref.user", DEFAULT_COREF_USER_TEMPLATE,
+                Map.of("history", historyText.toString(),
+                        "query", query == null ? "" : query));
 
         ChatResponse response = chatModelProvider.chat().chat(
-                SystemMessage.from("你是一个指代消解助手。只返回消解后的查询文本，不要任何解释。"),
-                UserMessage.from(prompt)
+                SystemMessage.from(systemPrompt),
+                UserMessage.from(userPrompt)
         );
-        recordCoreferenceUsage(response, prompt);
+        recordCoreferenceUsage(response, userPrompt);
         return response.aiMessage() == null ? null : response.aiMessage().text();
     }
 
@@ -365,11 +393,14 @@ public class QueryRewriteService{
     private QueryRewriteResult buildNoneResult(String query) {
         String result = (query != null) ? query.trim() : "";
         return QueryRewriteResult.builder()
+                .originalQuery(query)
                 .rewrittenQuery(result)
+                .retrievalQueries(List.of(result))
                 .expandKeywords(Collections.emptyList())
                 .excludeKeywords(Collections.emptyList())
                 .confidence(0.0)
                 .path(RewritePath.NONE)
+                .effectiveRewrite(false)
                 .build();
     }
 

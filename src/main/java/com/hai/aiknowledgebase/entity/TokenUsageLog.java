@@ -27,7 +27,7 @@ public class TokenUsageLog {
     @TableId(type = IdType.AUTO)
     private Long id;
 
-    /** 业务类型：CHAT / RERANK / REWRITE */
+    /** 业务类型：CHAT / RERANK / REWRITE / EVAL_GEN */
     private String bizType;
 
     /** 供应商：DASHSCOPE / OPENAI_COMPAT / OLLAMA / ONNX ... */

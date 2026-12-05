@@ -77,6 +77,8 @@ public class LocalLLMRewriter {
     private final ThresholdsConfig thresholdsConfig;
     /** 参数值读取器：改写开关 / 超时 / 保真度阈值支持参数管理热更 */
     private final ParamValueProvider paramValueProvider;
+    /** Prompt 模板动态读取器：rewrite.system 模板 DB APPLIED 版本 > Java 硬编码 */
+    private final com.hai.aiknowledgebase.service.PromptValueProvider promptValueProvider;
     /** Token 消耗计量（系统看板数据源） */
     private final TokenUsageRecorder tokenUsageRecorder;
 
@@ -101,6 +103,7 @@ public class LocalLLMRewriter {
                                @Qualifier("rewriteTaskExecutor") ThreadPoolTaskExecutor rewriteTaskExecutor,
                                ThresholdsConfig thresholdsConfig,
                                ParamValueProvider paramValueProvider,
+                               com.hai.aiknowledgebase.service.PromptValueProvider promptValueProvider,
                                ChatModelProvider chatModelProvider,
                                TokenUsageRecorder tokenUsageRecorder) {
         this.classifier = classifier;
@@ -108,6 +111,7 @@ public class LocalLLMRewriter {
         this.rewriteTaskExecutor = rewriteTaskExecutor;
         this.thresholdsConfig = thresholdsConfig;
         this.paramValueProvider = paramValueProvider;
+        this.promptValueProvider = promptValueProvider;
         this.chatModelProvider = chatModelProvider;
         this.tokenUsageRecorder = tokenUsageRecorder;
     }
@@ -144,7 +148,7 @@ public class LocalLLMRewriter {
      */
     public QueryRewriteResult rewrite(String query, List<String> history, boolean bypassCache) {
         if (!isAvailable()) {
-            return fallback(query);
+            return fallback(query, "LLM_UNAVAILABLE");
         }
 
         // 当前改写模型的来源标签：本地(Ollama) / 云端(通义/DeepSeek等)，用于动态日志
@@ -164,14 +168,17 @@ public class LocalLLMRewriter {
         if (classifier.isSelfContainedQuestion(query)) {
             log.info("查询已是完整问句，跳过改写: {}", query);
             QueryRewriteResult direct = QueryRewriteResult.builder()
+                    .originalQuery(query)
                     .rewrittenQuery(query)
                     .subQueries(Collections.emptyList())
+                    .retrievalQueries(List.of(query))
                     .expandKeywords(Collections.emptyList())
                     .excludeKeywords(Collections.emptyList())
                     .confidence(1.0)
                     .path(RewritePath.NONE)
+                    .effectiveRewrite(false)
                     .build();
-            if (cacheable(history)) {
+            if (cacheable(history) && !bypassCache) {
                 cache.put(query, direct);
             }
             return direct;
@@ -185,13 +192,14 @@ public class LocalLLMRewriter {
         try {
             rewritten = callWithTimeout(prompt);
         } catch (Exception e) {
+            String reason = e.getMessage() != null && e.getMessage().contains("超时") ? "LLM_TIMEOUT" : "LLM_ERROR";
             log.warn("{} 改写失败/超时，回退到原查询: {}", providerLabel, e.getMessage());
-            return fallback(query);
+            return fallback(query, reason);
         }
         // 4.5 空响应防御：模型可能返回空文本，后续 parseSubQueries 会 NPE
         if (rewritten == null || rewritten.isBlank()) {
             log.warn("{} 返回空响应，回退到原查询: {}", providerLabel, query);
-            return fallback(query);
+            return fallback(query, "EMPTY_RESPONSE");
         }
 
         // 5. 后处理 + 子查询提取
@@ -202,7 +210,7 @@ public class LocalLLMRewriter {
         if (isAnswerInsteadOfRewrite(rewritten, query)) {
             log.warn("{} 未按要求改写(疑似直接回答)，回退到原查询: {} → {}",
                     providerLabel, query, rewritten.substring(0, Math.min(80, rewritten.length())));
-            return fallback(query);
+            return fallback(query, "ANSWER_STYLE_OUTPUT");
         }
 
         // 6. 保真度校验
@@ -214,26 +222,37 @@ public class LocalLLMRewriter {
         if (fidelity < fidelityThreshold) {
             log.info("改写保真度不足 ({} < {})，回退到原查询: {} → {}",
                     String.format("%.3f", fidelity), fidelityThreshold, query, rewritten);
-            return fallback(query);
+            return fallback(query, "LOW_FIDELITY");
         }
 
-        // 6.5 子查询语义多样性校验：丢弃过度拆分
+        // 6.5 子查询语义多样性校验：丢弃过度拆分，但保留已通过保真度校验的主查询
         List<String> finalSubQueries = parseResult.subQueries;
+        String fallbackReason = null;
         if (!finalSubQueries.isEmpty() && !validateSubQueryDiversity(finalSubQueries)) {
             finalSubQueries = Collections.emptyList();
+            fallbackReason = "SUBQUERY_LOW_DIVERSITY";
         }
+
+        List<String> retrievalQueries = new ArrayList<>();
+        retrievalQueries.add(rewritten);
+        retrievalQueries.addAll(finalSubQueries);
+        boolean effectiveRewrite = !Objects.equals(query, rewritten) || !finalSubQueries.isEmpty();
 
         // 7. 构建结果
         QueryRewriteResult result = QueryRewriteResult.builder()
+                .originalQuery(query)
                 .rewrittenQuery(rewritten)
                 .subQueries(finalSubQueries)
+                .retrievalQueries(retrievalQueries)
                 .expandKeywords(extractExpandKeywords(rewritten))
                 .excludeKeywords(Collections.emptyList())
                 .confidence(fidelity)
                 .path(RewritePath.LLM_REWRITE)
+                .fallbackReason(fallbackReason)
+                .effectiveRewrite(effectiveRewrite)
                 .build();
 
-        if (cacheable(history)) {
+        if (cacheable(history) && !bypassCache) {
             cache.put(query, result);
         }
         log.info("{} 改写: {} → {} (子查询: {}, 保真度: {})",
@@ -284,10 +303,12 @@ public class LocalLLMRewriter {
     private String callWithTimeout(String prompt) {
         // 超时时间：参数管理热更优先，yml 兜底
         long timeoutMs = paramValueProvider.getInt("queryRewrite.llmTimeoutMs", (int) rewriteTimeoutMs);
+        // Prompt 模板：DB APPLIED 版本优先，Java 硬编码 REWRITE_SYSTEM_PROMPT 兜底
+        String systemPrompt = promptValueProvider.getText("rewrite.system", REWRITE_SYSTEM_PROMPT);
         Future<String> future = rewriteTaskExecutor.submit(() -> {
             long start = System.currentTimeMillis();
             ChatResponse response = chatModelProvider.rewrite().chat(
-                    dev.langchain4j.data.message.SystemMessage.from(REWRITE_SYSTEM_PROMPT),
+                    dev.langchain4j.data.message.SystemMessage.from(systemPrompt),
                     dev.langchain4j.data.message.UserMessage.from(prompt)
             );
             String text = response.aiMessage() == null ? null : response.aiMessage().text();
@@ -480,10 +501,10 @@ public class LocalLLMRewriter {
                 "queryRewrite.maxSubQueries", DEFAULT_MAX_SUB_QUERIES);
         maxSubQueries = Math.max(1, Math.min(maxSubQueries, HARD_MAX_SUB_QUERIES));
 
-        // 超过上限：丢弃拆分，全部内容拼成一个单查询
+        // 超过上限：丢弃拆分，但不再把全部片段用 | 拼回主查询，避免污染向量/BM25 检索
         if (uniqueList.size() > maxSubQueries) {
-            log.info("子查询数量({})超过上限({})，丢弃拆分回退单查询", uniqueList.size(), maxSubQueries);
-            return new SubQueryParseResult(String.join(" | ", uniqueList), Collections.emptyList());
+            log.info("子查询数量({})超过上限({})，丢弃拆分，仅保留首个主查询", uniqueList.size(), maxSubQueries);
+            return new SubQueryParseResult(uniqueList.get(0), Collections.emptyList());
         }
 
         String mainQuery = uniqueList.get(0);
@@ -561,13 +582,18 @@ public class LocalLLMRewriter {
         return keywords;
     }
 
-    private QueryRewriteResult fallback(String query) {
+    private QueryRewriteResult fallback(String query, String reason) {
         return QueryRewriteResult.builder()
+                .originalQuery(query)
                 .rewrittenQuery(query)
+                .subQueries(Collections.emptyList())
+                .retrievalQueries(List.of(query))
                 .expandKeywords(Collections.emptyList())
                 .excludeKeywords(Collections.emptyList())
                 .confidence(0.50)
-                .path(RewritePath.L1_RULE)  // 标记为降级
+                .path(RewritePath.LLM_FALLBACK)
+                .fallbackReason(reason)
+                .effectiveRewrite(false)
                 .build();
     }
 }

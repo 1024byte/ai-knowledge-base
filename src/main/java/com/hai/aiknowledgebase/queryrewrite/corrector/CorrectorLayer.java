@@ -20,7 +20,7 @@ public interface CorrectorLayer {
     /**
      * 获取纠错层标识
      *
-     * @return 层名称（L1/L2/L3）
+     * @return 层名称（L1/L2）
      */
     String getLayerName();
 

@@ -306,20 +306,29 @@ public class RetrievalCoordinator {
                 : paramValueProvider.getDouble("retrieval.vectorMinScore", getMinVectorScore());
         boolean singleRerank = paramValueProvider.getBoolean(
                 "retrieval.multiQuerySingleRerank", true);
+        boolean includeMainQuery = paramValueProvider.getBoolean(
+                "queryRewrite.multiQuery.includeMainQuery", true);
+
+        List<String> recallQueries = new ArrayList<>();
+        if (includeMainQuery) {
+            recallQueries.add(rerankQuery);
+        }
+        recallQueries.addAll(subQueries);
+
         if (!singleRerank) {
             log.info("multiQuerySingleRerank=false，回退为每子查询完整链路（旧行为）");
-            return legacyMultiQueryRetrieve(subQueries, totalTopK, effectiveMinScore,
+            return legacyMultiQueryRetrieve(recallQueries, totalTopK, effectiveMinScore,
                     expandKeywords, excludeKeywords, kbIds);
         }
 
-        int perQueryTopK = Math.max(3, totalTopK / subQueries.size());
+        int perQueryTopK = Math.max(3, totalTopK / recallQueries.size());
         int rrfK = paramValueProvider.getInt("retrieval.rrfK", rankFusion.getDefaultRrfK());
-        log.info("多子查询统一精排: {} 个子查询 | perQueryTopK={} | 精排query={}",
-                subQueries.size(), perQueryTopK, rerankQuery);
+        log.info("多子查询统一精排: includeMainQuery={} | 召回查询数={} | perQueryTopK={} | 精排query={}",
+                includeMainQuery, recallQueries.size(), perQueryTopK, rerankQuery);
 
-        // ===== 阶段1：每子查询只做混合检索 + RRF（不精排、不做后处理）=====
-        List<CompletableFuture<TimedResult>> futures = new ArrayList<>(subQueries.size());
-        for (String subQuery : subQueries) {
+        // ===== 阶段1：每个召回查询只做混合检索 + RRF（不精排、不做后处理）=====
+        List<CompletableFuture<TimedResult>> futures = new ArrayList<>(recallQueries.size());
+        for (String subQuery : recallQueries) {
             futures.add(CompletableFuture.supplyAsync(() -> {
                 long start = System.currentTimeMillis();
                 List<RankedResult> results =
@@ -331,8 +340,8 @@ public class RetrievalCoordinator {
         // 合并去重：同一片段被多个子查询命中时保留分数更高的一份
         // 同时记录各子查询的召回键集合与耗时，供分路归因（不影响检索行为）
         Map<String, RankedResult> merged = new LinkedHashMap<>();
-        List<Set<String>> recalledKeys = new ArrayList<>(subQueries.size());
-        List<Long> recallMs = new ArrayList<>(subQueries.size());
+        List<Set<String>> recalledKeys = new ArrayList<>(recallQueries.size());
+        List<Long> recallMs = new ArrayList<>(recallQueries.size());
         for (int i = 0; i < futures.size(); i++) {
             Set<String> keys = new HashSet<>();
             long elapsed = -1L;
@@ -345,7 +354,7 @@ public class RetrievalCoordinator {
                             (existing, incoming) -> incoming.getScore() > existing.getScore() ? incoming : existing);
                 }
             } catch (Exception e) {
-                log.warn("子查询检索失败，跳过: subQuery={}, error={}", subQueries.get(i), e.getMessage());
+                log.warn("召回查询检索失败，跳过: query={}, error={}", recallQueries.get(i), e.getMessage());
             }
             recalledKeys.add(keys);
             recallMs.add(elapsed);
@@ -353,10 +362,10 @@ public class RetrievalCoordinator {
 
         List<RankedResult> candidates = new ArrayList<>(merged.values());
         candidates.sort((a, b) -> Double.compare(b.getScore(), a.getScore()));
-        log.info("子查询合并去重后候选数: {}", candidates.size());
+        log.info("召回查询合并去重后候选数: {}", candidates.size());
 
         List<RankedResult> finalResults = applyPostProcessing(candidates, rerankQuery, excludeKeywords);
-        logSubQueryAttribution(subQueries, recalledKeys, recallMs, finalResults, candidates.size());
+        logSubQueryAttribution(recallQueries, includeMainQuery, recalledKeys, recallMs, finalResults, candidates.size());
         return finalResults;
     }
 
@@ -366,7 +375,8 @@ public class RetrievalCoordinator {
      *
      * <p>仅用于观测，帮助判断"子查询是否真的有贡献"，不参与任何排序或过滤。</p>
      */
-    private void logSubQueryAttribution(List<String> subQueries, List<Set<String>> recalledKeys,
+    private void logSubQueryAttribution(List<String> subQueries, boolean includeMainQuery,
+                                        List<Set<String>> recalledKeys,
                                         List<Long> recallMs, List<RankedResult> finalResults,
                                         int candidateCount) {
         // key → 召回该片段的子查询下标集合
@@ -402,11 +412,12 @@ public class RetrievalCoordinator {
                     exclusiveRecall++;
                 }
             }
-            log.info("子查询分路归因: idx={} | 召回={} | 独占召回={} | 检索耗时={}ms | 最终贡献={} | 独占贡献={} | subQuery={}",
-                    i + 1, recalledKeys.get(i).size(), exclusiveRecall, recallMs.get(i),
+            String role = includeMainQuery && i == 0 ? "main" : "subQuery";
+            log.info("召回查询分路归因: role={} | idx={} | 召回={} | 独占召回={} | 检索耗时={}ms | 最终贡献={} | 独占贡献={} | query={}",
+                    role, i + 1, recalledKeys.get(i).size(), exclusiveRecall, recallMs.get(i),
                     contributed[i], exclusiveContributed[i], subQueries.get(i));
         }
-        log.info("子查询归因汇总: 子查询数={} | 合并候选={} | 最终返回={} | 无法归因={}",
+        log.info("召回查询归因汇总: 召回查询数={} | 合并候选={} | 最终返回={} | 无法归因={}",
                 subQueries.size(), candidateCount, finalResults.size(), unattributed);
     }
 

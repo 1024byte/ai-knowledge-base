@@ -16,8 +16,14 @@ import java.util.List;
 @AllArgsConstructor
 public class QueryRewriteResult {
 
+    /** 进入改写链路前的原始查询（纠错前） */
+    private String originalQuery;
+
     /** 改写后的主查询（用于向量检索） */
     private String rewrittenQuery;
+
+    /** 实际参与召回的查询列表：主查询在前，子查询在后 */
+    private List<String> retrievalQueries;
 
     /** 扩展的关键词列表（用于 BM25 精确匹配） */
     private List<String> expandKeywords;
@@ -34,9 +40,6 @@ public class QueryRewriteResult {
     /** 任务分解子查询（LLM 改写时可能产生多个子查询） */
     private List<String> subQueries;
 
-    /** HyDE 假设性答案（可选，用于语义增强） */
-    private String hypotheticAnswer;
-
     /** 是否触发漂移校验拦截 */
     private boolean driftBlocked;
 
@@ -46,8 +49,19 @@ public class QueryRewriteResult {
     /** 检索质量评分（0.0-1.0），仅检索后回填，默认 -1 表示未评估 */
     private double retrievalQuality;
 
+    /** LLM 回退原因：LLM_TIMEOUT / EMPTY_RESPONSE / LOW_FIDELITY / ANSWER_STYLE_OUTPUT 等 */
+    private String fallbackReason;
+
+    /** 是否发生了实质性改写：主查询变化或产生了子查询 */
+    private boolean effectiveRewrite;
+
     /** 是否发生了实质性的改写 */
     public boolean isRewritten() {
         return rewrittenQuery != null && !rewrittenQuery.isEmpty() && path != RewritePath.NONE;
+    }
+
+    /** 是否产生了可用于多查询召回的子查询 */
+    public boolean hasSubQueries() {
+        return subQueries != null && !subQueries.isEmpty();
     }
 }

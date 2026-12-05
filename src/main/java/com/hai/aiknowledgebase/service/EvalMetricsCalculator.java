@@ -118,13 +118,29 @@ public final class EvalMetricsCalculator {
     /**
      * 聚合成功 Case 的汇总指标。
      *
-     * @param successful         成功 Case 的指标列表
-     * @param totalMsList        成功 Case 的耗时（与 successful 等长）
-     * @param rewriteAppliedCount 执行了查询改写的 Case 数
-     * @param failedCount        失败 Case 数
+     * @param successful          成功 Case 的指标列表
+     * @param totalMsList         成功 Case 的耗时（与 successful 等长）
+     * @param rewriteAppliedCount 执行了查询改写流程的 Case 数
+     * @param rewriteEffectiveCount 实际发生有效改写的 Case 数
+     * @param rewriteFallbackCount LLM 改写回退的 Case 数
+     * @param pathDistribution    改写路径分布计数
+     * @param strategyDistribution 改写策略分布计数
+     * @param failedCount         失败 Case 数
      */
+    /** 兼容旧调用方：不统计有效改写/回退/分布时的便捷重载。 */
     public static EvalMetricsSummary aggregate(List<CaseMetrics> successful, List<Long> totalMsList,
                                                long rewriteAppliedCount, int failedCount) {
+        return aggregate(successful, totalMsList, rewriteAppliedCount, 0L, 0L,
+                new HashMap<>(), new HashMap<>(), failedCount);
+    }
+
+    public static EvalMetricsSummary aggregate(List<CaseMetrics> successful, List<Long> totalMsList,
+                                               long rewriteAppliedCount,
+                                               long rewriteEffectiveCount,
+                                               long rewriteFallbackCount,
+                                               Map<String, Integer> pathDistribution,
+                                               Map<String, Integer> strategyDistribution,
+                                               int failedCount) {
         int n = successful.size();
         if (n == 0) {
             return null;
@@ -169,9 +185,26 @@ public final class EvalMetricsCalculator {
                 .p50Ms(percentile(sorted, 0.50))
                 .p95Ms(percentile(sorted, 0.95))
                 .rewriteAppliedRate(round4((double) rewriteAppliedCount / n))
+                .rewriteEffectiveRate(round4((double) rewriteEffectiveCount / n))
+                .rewriteFallbackRate(round4((double) rewriteFallbackCount / n))
+                .rewritePathDistribution(distribution(pathDistribution, n))
+                .rewriteStrategyDistribution(distribution(strategyDistribution, n))
                 .successCount(n)
                 .failedCount(failedCount)
                 .build();
+    }
+
+    private static Map<String, Double> distribution(Map<String, Integer> counts, int n) {
+        Map<String, Double> result = new HashMap<>();
+        if (counts == null || n == 0) {
+            return result;
+        }
+        for (Map.Entry<String, Integer> entry : counts.entrySet()) {
+            if (entry.getKey() != null && entry.getValue() != null) {
+                result.put(entry.getKey(), round4((double) entry.getValue() / n));
+            }
+        }
+        return result;
     }
 
     /** nearest-rank 百分位：sorted[ceil(p*N)-1]。 */

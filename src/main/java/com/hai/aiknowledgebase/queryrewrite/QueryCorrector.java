@@ -9,11 +9,10 @@ import org.springframework.stereotype.Service;
  * 查询纠错服务（Query Corrector）
  *
  * <h2>功能概述</h2>
- * 采用三层漏斗模型进行查询纠错，由 {@link FunnelQueryCorrector} 编排：
+ * 采用 L1/L2 漏斗模型进行查询纠错，由 {@link FunnelQueryCorrector} 编排：
  * <ol>
- *   <li><b>L1: word-checker</b> — 词典 + 编辑距离，50ms 超时，置信度阈值 0.85</li>
- *   <li><b>L2: 拼音匹配</b> — 同音字匹配 + 编辑距离，200ms 超时，置信度阈值 0.80</li>
- *   <li><b>L3: LLM 语义</b> — 语义理解兜底，2000ms 超时</li>
+ *   <li><b>L1: word-checker</b> — 词典 + 编辑距离</li>
+ *   <li><b>L2: 拼音匹配</b> — 业务词典 + 同音字匹配 + 编辑距离</li>
  * </ol>
  * 每层超时自动降级，不阻塞主流程。全部失败时返回原始查询。
  *
@@ -25,7 +24,7 @@ import org.springframework.stereotype.Service;
  * 纠错逻辑委托给 {@link FunnelQueryCorrector}，本类只负责接口适配。
  * 调用方通过比较返回值与原始查询来判断是否发生了纠错，无需额外的状态查询 API。
  *
- * @see FunnelQueryCorrector 三层漏斗编排器
+ * @see FunnelQueryCorrector L1/L2 漏斗编排器
  * @see QueryRewriteService 查询改写服务（调用方）
  */
 @Slf4j
@@ -36,7 +35,7 @@ public class QueryCorrector {
     private final FunnelQueryCorrector funnelQueryCorrector;
 
     /**
-     * 对查询进行纠错（委托给三层漏斗）
+     * 对查询进行纠错（委托给 L1/L2 漏斗）
      *
      * @param query 原始查询文本，可能为 null 或空字符串
      * @return 纠错后的查询文本。如果未发生纠错，返回原始查询

@@ -117,4 +117,40 @@ public class AsyncConfig {
         executor.initialize();
         return executor;
     }
+
+    /**
+     * Case 自动生成任务调度线程池
+     * - 与评测运行池隔离，避免长耗时生成任务把评测 Run 顶掉
+     * - 单线程串行推进，队列 10 容纳不同评测集的生成请求
+     */
+    @Bean(name = "evalGenTaskExecutor")
+    public ThreadPoolTaskExecutor evalGenTaskExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(1);
+        executor.setMaxPoolSize(1);
+        executor.setQueueCapacity(10);
+        executor.setThreadNamePrefix("EvalGen-");
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.AbortPolicy());
+        executor.setWaitForTasksToCompleteOnShutdown(false);
+        executor.initialize();
+        return executor;
+    }
+
+    /**
+     * Case 自动生成 LLM 并行调用线程池
+     * - 并发 3：把串行的「片段数 × 单次生成」压缩到约 1/3 耗时
+     * - CallerRunsPolicy：池满时降级到任务线程执行，不丢片段
+     */
+    @Bean(name = "evalGenLlmExecutor")
+    public ThreadPoolTaskExecutor evalGenLlmExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(3);
+        executor.setMaxPoolSize(3);
+        executor.setQueueCapacity(100);
+        executor.setThreadNamePrefix("EvalGenLlm-");
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+        executor.setWaitForTasksToCompleteOnShutdown(false);
+        executor.initialize();
+        return executor;
+    }
 }

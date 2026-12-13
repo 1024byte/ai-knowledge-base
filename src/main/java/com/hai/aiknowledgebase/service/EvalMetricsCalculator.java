@@ -5,6 +5,7 @@ import com.hai.aiknowledgebase.dto.eval.EvalMetricsSummary;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -30,7 +31,7 @@ public final class EvalMetricsCalculator {
     private EvalMetricsCalculator() {
     }
 
-    /** 单 Case 指标（全 K 保留在内存中用于聚合，落库只取部分字段）。 */
+    /** 单 Case 文档级指标（全 K 保留在内存中用于聚合，落库只取部分字段）。 */
     public record CaseMetrics(
             Integer firstHitRank,
             Map<String, Boolean> hitAtK,
@@ -50,13 +51,36 @@ public final class EvalMetricsCalculator {
         }
     }
 
-    /** 计算单条 Case 的检索指标。 */
-    public static CaseMetrics caseMetrics(RecallTestResponse response, List<Long> relevantDocumentIds) {
-        List<RecallTestResponse.RecallResultItem> items =
-                response != null && response.getResults() != null && response.getResults().getFinalResults() != null
-                        ? response.getResults().getFinalResults()
-                        : List.of();
+    /** 单 Case 切片级指标，仅当 Case 标注了 relevantChunkIds 时生成。 */
+    public record ChunkCaseMetrics(
+            Integer firstHitRank,
+            Map<String, Boolean> hitAtK,
+            Map<String, Double> recallAtK,
+            Map<String, Double> precisionAtK,
+            Map<String, Double> ndcgAtK,
+            double mrr) {
 
+        public double recallAt(int k) {
+            return recallAtK.getOrDefault(String.valueOf(k), 0.0);
+        }
+
+        public double ndcgAt(int k) {
+            return ndcgAtK.getOrDefault(String.valueOf(k), 0.0);
+        }
+    }
+
+    private record LevelMetrics(
+            Integer firstHitRank,
+            Map<String, Boolean> hitAtK,
+            Map<String, Double> recallAtK,
+            Map<String, Double> precisionAtK,
+            Map<String, Double> ndcgAtK,
+            double mrr) {
+    }
+
+    /** 计算单条 Case 的文档级检索指标。 */
+    public static CaseMetrics caseMetrics(RecallTestResponse response, List<Long> relevantDocumentIds) {
+        List<RecallTestResponse.RecallResultItem> items = finalResults(response);
         Set<Long> relevant = relevantDocumentIds == null ? Set.of() : new LinkedHashSet<>(relevantDocumentIds);
 
         List<Long> docSequence = new ArrayList<>(items.size());
@@ -66,10 +90,67 @@ public final class EvalMetricsCalculator {
             scores.add(item.getScore());
         }
 
+        LevelMetrics level = compute(docSequence, relevant);
+        return new CaseMetrics(level.firstHitRank(), level.hitAtK(), level.recallAtK(),
+                level.precisionAtK(), level.ndcgAtK(), level.mrr(), docSequence, scores);
+    }
+
+    /**
+     * 计算单条 Case 的切片级指标。
+     *
+     * <p>仅当 Case 标注了证据切片时返回结果，否则返回 null，由调用方回退文档级。</p>
+     */
+    public static ChunkCaseMetrics chunkCaseMetrics(RecallTestResponse response, List<Long> relevantChunkIds) {
+        if (relevantChunkIds == null || relevantChunkIds.isEmpty()) {
+            return null;
+        }
+        List<RecallTestResponse.RecallResultItem> items = finalResults(response);
+        List<Long> chunkSequence = new ArrayList<>(items.size());
+        for (RecallTestResponse.RecallResultItem item : items) {
+            chunkSequence.add(item.getChunkId());
+        }
+        LevelMetrics level = compute(chunkSequence, new LinkedHashSet<>(relevantChunkIds));
+        return new ChunkCaseMetrics(level.firstHitRank(), level.hitAtK(), level.recallAtK(),
+                level.precisionAtK(), level.ndcgAtK(), level.mrr());
+    }
+
+    /**
+     * 计算单条 Case 的内容级指标（多标签 + 子串匹配）。
+     *
+     * <p>与切片级的区别：不再要求检索块 id 与标注块 id 完全相等，
+     * 只要检索块包含 gold 块的文本片段（或命中自动扩展的重叠副本）即视为命中。</p>
+     *
+     * <p>Recall / NDCG 的分母只取标注块，不含自动并入的重叠副本：副本命中会映射回它的
+     * 标注块，因此「召回标注块」与「召回副本」得分一致，不会因副本数量压低 Recall。</p>
+     *
+     * @param goldSet 内容级 gold 集（标注块 + 自动扩展的重叠副本，含副本归属关系）
+     */
+    public static ChunkCaseMetrics contentCaseMetrics(RecallTestResponse response,
+                                                      EvalContentMatcher.GoldSet goldSet) {
+        if (goldSet == null || goldSet.isEmpty()) {
+            return null;
+        }
+        List<RecallTestResponse.RecallResultItem> items = finalResults(response);
+        List<Long> sequence = EvalContentMatcher.contentSequence(items, goldSet);
+        LevelMetrics level = compute(sequence, new LinkedHashSet<>(goldSet.annotatedIds()));
+        return new ChunkCaseMetrics(level.firstHitRank(), level.hitAtK(), level.recallAtK(),
+                level.precisionAtK(), level.ndcgAtK(), level.mrr());
+    }
+
+    private static List<RecallTestResponse.RecallResultItem> finalResults(RecallTestResponse response) {
+        return response != null && response.getResults() != null && response.getResults().getFinalResults() != null
+                ? response.getResults().getFinalResults()
+                : List.of();
+    }
+
+    /**
+     * 通用排名指标计算：文档级与切片级共用，只是 sequence 的元素含义不同。
+     */
+    private static LevelMetrics compute(List<Long> sequence, Set<Long> relevant) {
         Integer firstHitRank = null;
-        for (int i = 0; i < docSequence.size(); i++) {
-            Long docId = docSequence.get(i);
-            if (docId != null && relevant.contains(docId)) {
+        for (int i = 0; i < sequence.size(); i++) {
+            Long id = sequence.get(i);
+            if (id != null && relevant.contains(id)) {
                 firstHitRank = i + 1;
                 break;
             }
@@ -80,28 +161,28 @@ public final class EvalMetricsCalculator {
         Map<String, Double> precisionAtK = new HashMap<>();
         Map<String, Double> ndcgAtK = new HashMap<>();
         for (int k : KS) {
-            int limit = Math.min(k, docSequence.size());
-            Set<Long> uniqueDocs = new LinkedHashSet<>();
+            int limit = Math.min(k, sequence.size());
+            Set<Long> uniqueIds = new LinkedHashSet<>();
             Set<Long> uniqueRelevant = new LinkedHashSet<>();
-            Set<Long> scoredDocs = new LinkedHashSet<>();
+            Set<Long> scoredIds = new LinkedHashSet<>();
             double dcg = 0.0;
             for (int i = 0; i < limit; i++) {
-                Long docId = docSequence.get(i);
-                if (docId == null) {
+                Long id = sequence.get(i);
+                if (id == null) {
                     continue;
                 }
-                uniqueDocs.add(docId);
-                if (!scoredDocs.add(docId)) {
+                uniqueIds.add(id);
+                if (!scoredIds.add(id)) {
                     continue;
                 }
-                if (relevant.contains(docId)) {
-                    uniqueRelevant.add(docId);
-                    dcg += 1.0 / log2(scoredDocs.size() + 1.0);
+                if (relevant.contains(id)) {
+                    uniqueRelevant.add(id);
+                    dcg += 1.0 / log2(scoredIds.size() + 1.0);
                 }
             }
             hitAtK.put(String.valueOf(k), !uniqueRelevant.isEmpty());
             recallAtK.put(String.valueOf(k), relevant.isEmpty() ? 0.0 : round4((double) uniqueRelevant.size() / relevant.size()));
-            precisionAtK.put(String.valueOf(k), uniqueDocs.isEmpty() ? 0.0 : round4((double) uniqueRelevant.size() / uniqueDocs.size()));
+            precisionAtK.put(String.valueOf(k), uniqueIds.isEmpty() ? 0.0 : round4((double) uniqueRelevant.size() / uniqueIds.size()));
 
             double idcg = 0.0;
             int idealLength = Math.min(relevant.size(), k);
@@ -112,7 +193,7 @@ public final class EvalMetricsCalculator {
         }
 
         double mrr = firstHitRank == null ? 0.0 : round4(1.0 / firstHitRank);
-        return new CaseMetrics(firstHitRank, hitAtK, recallAtK, precisionAtK, ndcgAtK, mrr, docSequence, scores);
+        return new LevelMetrics(firstHitRank, hitAtK, recallAtK, precisionAtK, ndcgAtK, mrr);
     }
 
     /**
@@ -194,6 +275,84 @@ public final class EvalMetricsCalculator {
                 .build();
     }
 
+    /**
+     * 在文档级汇总基础上补充切片级汇总。
+     *
+     * <p>文档级指标覆盖全部成功 Case；切片级指标只统计有证据切片标注的 Case，
+     * 避免混合口径被平均后失真。</p>
+     */
+    public static EvalMetricsSummary aggregateWithChunk(
+            List<CaseMetrics> successful,
+            List<ChunkCaseMetrics> chunkSuccessful,
+            List<ChunkCaseMetrics> contentSuccessful,
+            List<Long> totalMsList,
+            long rewriteAppliedCount,
+            long rewriteEffectiveCount,
+            long rewriteFallbackCount,
+            Map<String, Integer> pathDistribution,
+            Map<String, Integer> strategyDistribution,
+            int failedCount) {
+        EvalMetricsSummary summary = aggregate(successful, totalMsList, rewriteAppliedCount,
+                rewriteEffectiveCount, rewriteFallbackCount, pathDistribution, strategyDistribution, failedCount);
+        if (summary == null) {
+            return null;
+        }
+        int chunkCount = chunkSuccessful == null ? 0 : chunkSuccessful.size();
+        summary.setChunkAnnotatedCount(chunkCount);
+        summary.setDocumentLevelCount(Math.max(0, successful.size() - chunkCount));
+        if (chunkCount > 0) {
+            SubsetAggregate chunk = subsetAggregate(chunkSuccessful);
+            summary.setChunkHitRate(chunk.hitRate());
+            summary.setChunkRecall(chunk.recall());
+            summary.setChunkPrecision(chunk.precision());
+            summary.setChunkMrr(chunk.mrr());
+            summary.setChunkNdcg(chunk.ndcg());
+        }
+        if (contentSuccessful != null && !contentSuccessful.isEmpty()) {
+            SubsetAggregate content = subsetAggregate(contentSuccessful);
+            summary.setContentHitRate(content.hitRate());
+            summary.setContentRecall(content.recall());
+            summary.setContentPrecision(content.precision());
+            summary.setContentMrr(content.mrr());
+            summary.setContentNdcg(content.ndcg());
+        }
+        return summary;
+    }
+
+    private record SubsetAggregate(Map<String, Double> hitRate, Map<String, Double> recall,
+                                   Map<String, Double> precision, Double mrr,
+                                   Map<String, Double> ndcg) {
+    }
+
+    /** 切片级 / 内容级共用的子集指标聚合。 */
+    private static SubsetAggregate subsetAggregate(List<ChunkCaseMetrics> metrics) {
+        int count = metrics.size();
+        Map<String, Double> hitRate = new HashMap<>();
+        Map<String, Double> recall = new HashMap<>();
+        Map<String, Double> precision = new HashMap<>();
+        Map<String, Double> ndcg = new HashMap<>();
+        for (int k : KS) {
+            String key = String.valueOf(k);
+            double hit = 0, rec = 0, prec = 0;
+            for (ChunkCaseMetrics m : metrics) {
+                hit += Boolean.TRUE.equals(m.hitAtK().get(key)) ? 1 : 0;
+                rec += m.recallAtK().getOrDefault(key, 0.0);
+                prec += m.precisionAtK().getOrDefault(key, 0.0);
+            }
+            hitRate.put(key, round4(hit / count));
+            recall.put(key, round4(rec / count));
+            precision.put(key, round4(prec / count));
+        }
+        double mrrSum = 0;
+        double ndcgSum = 0;
+        for (ChunkCaseMetrics m : metrics) {
+            mrrSum += m.mrr();
+            ndcgSum += m.ndcgAt(10);
+        }
+        ndcg.put("10", round4(ndcgSum / count));
+        return new SubsetAggregate(hitRate, recall, precision, round4(mrrSum / count), ndcg);
+    }
+
     private static Map<String, Double> distribution(Map<String, Integer> counts, int n) {
         Map<String, Double> result = new HashMap<>();
         if (counts == null || n == 0) {
@@ -215,6 +374,40 @@ public final class EvalMetricsCalculator {
         int index = (int) Math.ceil(p * sorted.size()) - 1;
         index = Math.max(0, Math.min(index, sorted.size() - 1));
         return sorted.get(index);
+    }
+
+    /** 阶段耗时维度，与检索链路保持一致。 */
+    public static final List<String> STAGES = List.of("rewrite", "vector", "bm25", "rerank");
+
+    public record StageLatency(Map<String, Long> avg, Map<String, Long> p50, Map<String, Long> p95) {
+    }
+
+    /**
+     * 分阶段统计耗时：每个阶段各自计算平均 / P50 / P95，跳过无样本的阶段。
+     *
+     * <p>P50 是某阶段自身耗时的中位数，用于回答"时间花在哪个阶段"，不能把总耗时的
+     * P50 归因到单个阶段。</p>
+     */
+    public static StageLatency stageLatency(Map<String, List<Long>> samples) {
+        Map<String, Long> avg = new LinkedHashMap<>();
+        Map<String, Long> p50 = new LinkedHashMap<>();
+        Map<String, Long> p95 = new LinkedHashMap<>();
+        for (String stage : STAGES) {
+            List<Long> values = samples.get(stage);
+            if (values == null || values.isEmpty()) {
+                continue;
+            }
+            List<Long> sorted = new ArrayList<>(values);
+            sorted.sort(Long::compareTo);
+            long sum = 0;
+            for (Long value : sorted) {
+                sum += value;
+            }
+            avg.put(stage, Math.round((double) sum / sorted.size()));
+            p50.put(stage, percentile(sorted, 0.50));
+            p95.put(stage, percentile(sorted, 0.95));
+        }
+        return new StageLatency(avg, p50, p95);
     }
 
     private static double log2(double v) {

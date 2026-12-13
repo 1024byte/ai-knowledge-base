@@ -14,7 +14,9 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -28,7 +30,7 @@ import static org.mockito.Mockito.lenient;
  *   <li>同级别编号子标题规范化（H2 + H2 编号子标题 → H2 + H3 子）</li>
  *   <li>完整切片流程（parseSections → iterativeChunk → mergeSmallChunks → applyOverlap）</li>
  *   <li>contextPrefix 层级路径正确性</li>
- *   <li>parent_text 元数据正确性</li>
+ *   <li>parent_index 父块归属与父块边界正确性</li>
  *   <li>边界情况（单个编号标题不触发、父标题有内容不触发、不同级别标题不触发）</li>
  *   <li>真实复杂不规则文档切片演练</li>
  * </ul>
@@ -57,10 +59,20 @@ class MarkdownDocumentChunkerTest {
      * 创建切片器实例（切片长度与重叠长度由参数决定）。
      */
     private MarkdownDocumentChunker createChunker(int minTokens, int maxTokens, int overlapTokens) {
+        // 父块上限放大到足够大：既有用例聚焦切片/重叠，不受父块划分影响
+        return createChunker(minTokens, maxTokens, overlapTokens, 1_000_000);
+    }
+
+    /**
+     * 创建切片器实例（可指定父块 token 上限）。
+     */
+    private MarkdownDocumentChunker createChunker(int minTokens, int maxTokens,
+                                                  int overlapTokens, int parentMaxTokens) {
         return new MarkdownDocumentChunker(
                 minTokens,
                 maxTokens,
                 overlapTokens,
+                parentMaxTokens,
                 tokenEstimator
         );
     }
@@ -197,8 +209,8 @@ class MarkdownDocumentChunkerTest {
         }
 
         @Test
-        @DisplayName("每个 chunk 应包含 parent_text 元数据")
-        void shouldHaveParentTextMetadata() {
+        @DisplayName("每个 chunk 应包含 parent_index 元数据")
+        void shouldHaveParentIndexMetadata() {
             String markdown = """
                     ## 腾讯云智能数智人系统优化方案：优化方案4选3
 
@@ -233,12 +245,358 @@ class MarkdownDocumentChunkerTest {
             assertThat(chunks).isNotEmpty();
 
             for (MarkdownDocumentChunker.Chunk chunk : chunks) {
-                String parentText = chunk.metadata().get("parent_text");
-                assertThat(parentText)
-                        .as("chunk '%s' 应有 parent_text 元数据", chunk.contextPrefix())
+                String parentIndex = chunk.metadata().get("parent_index");
+                assertThat(parentIndex)
+                        .as("chunk '%s' 应有 parent_index 元数据", chunk.contextPrefix())
                         .isNotNull()
                         .isNotBlank();
             }
+        }
+
+        @Test
+        @DisplayName("父块按标题层级划分，子切片不应跨父块携带其他章节内容")
+        void shouldSplitParentBlocksByHeading() {
+            String markdown = """
+                    ## 第一节
+
+                    第一节的正文内容，用于验证父块边界。
+
+                    ## 第二节
+
+                    第二节的正文内容，用于验证父块边界。
+                    """;
+
+            MarkdownDocumentChunker chunker = createChunker(1, 40, 10, 60);
+            List<MarkdownDocumentChunker.Chunk> chunks = chunker.chunk(markdown);
+
+            Set<String> parentIndexes = new HashSet<>();
+            for (MarkdownDocumentChunker.Chunk chunk : chunks) {
+                String parentIndex = chunk.metadata().get("parent_index");
+                assertThat(parentIndex).isNotNull();
+                parentIndexes.add(parentIndex);
+                if ("0".equals(parentIndex)) {
+                    assertThat(chunk.text()).as("第一节的切片不应包含第二节内容").doesNotContain("第二节");
+                } else {
+                    assertThat(chunk.text()).as("第二节的切片不应包含第一节正文").doesNotContain("第一节的正文");
+                }
+            }
+            assertThat(parentIndexes).hasSize(2);
+        }
+
+        @Test
+        @DisplayName("重叠文本应拼在上下文前缀之后，不产生多个 **上下文** 标记")
+        void shouldKeepSingleContextMarkerAfterOverlap() {
+            String markdown = """
+                    ## 第一章 长内容
+
+                    第一段内容，重复描述同一主题，用于触发重叠。
+
+                    第二段内容，继续描述同一主题，用于触发重叠。
+
+                    第三段内容，仍然描述同一主题，用于触发重叠。
+                    """;
+
+            MarkdownDocumentChunker chunker = createChunker(1, 60, 30, 1_000_000);
+            List<MarkdownDocumentChunker.Chunk> chunks = chunker.chunk(markdown);
+
+            assertThat(chunks.size()).isGreaterThan(1);
+            for (MarkdownDocumentChunker.Chunk chunk : chunks) {
+                String text = chunk.text();
+                int first = text.indexOf("**上下文**:");
+                assertThat(first).as("上下文前缀应位于切片开头").isEqualTo(0);
+                assertThat(text.indexOf("**上下文**:", first + 1))
+                        .as("切片内不应出现第二个上下文标记").isEqualTo(-1);
+            }
+        }
+    }
+
+    // ==================== 空标题父节点测试 ====================
+
+    @Nested
+    @DisplayName("无实质正文的父标题不应产出只有标题的碎片")
+    class EmptyHeadingParentTest {
+
+        @Test
+        @DisplayName("父标题直接下钻子标题时不应单独产出空标题 chunk")
+        void shouldNotCreateEmptyChunkWhenParentHasNoBody() {
+            String markdown = """
+                    ## 当你提问时
+
+                    ### 慎选提问的论坛
+
+                    小心选择你要提问的场合。如果你做了下述的事情，你很可能被忽略掉或者被看作失败者。
+                    在与主题不合的论坛上贴出你的问题，会让你看起来很不专业。
+
+                    ### Stack Overflow
+
+                    Stack Overflow 是一个非常好的提问场所，但在提问之前请先搜索是否已有类似问题。
+                    请使用清晰、正确、精准且合乎语法的语句来描述你的问题。
+                    """;
+
+            // parentMaxTokens 设小，强制父树走「超长 → 自身单独成块」分支
+            MarkdownDocumentChunker chunker = createChunker(100, 400, 0, 50);
+            List<MarkdownDocumentChunker.Chunk> chunks = chunker.chunk(markdown);
+
+            assertThat(chunks).isNotEmpty();
+            for (MarkdownDocumentChunker.Chunk chunk : chunks) {
+                // 去掉上下文前缀、标题行与 HTML 标签后，正文必须非空
+                String body = chunk.text().replaceFirst("^\\*\\*上下文\\*\\*:.*?\n\n", "").strip();
+                String meaningful = body.replaceAll("(?m)^#{1,6}\\s+.*$", "")
+                        .replaceAll("</?[a-zA-Z][^>]*>", "")
+                        .strip();
+                assertThat(meaningful)
+                        .as("chunk '%s' 不应只有标题而无实质正文", chunk.contextPrefix())
+                        .isNotEmpty();
+            }
+        }
+
+        @Test
+        @DisplayName("父标题正文只有 HTML 锚点时不应单独产出空标题 chunk")
+        void shouldNotCreateEmptyChunkWhenParentBodyIsOnlyHtmlAnchor() {
+            String markdown = """
+                    ## 如何解读答案
+
+                    <a id="rtfm"></a>
+
+                    ### RTFM 和 STFW
+
+                    有一个古老而神圣的传统：如果你收到 RTFM 的回应，回答者认为你应该去读手册。
+                    当然，基本上他是对的，你应该去读一读。
+                    """;
+
+            MarkdownDocumentChunker chunker = createChunker(100, 400, 0, 50);
+            List<MarkdownDocumentChunker.Chunk> chunks = chunker.chunk(markdown);
+
+            assertThat(chunks).isNotEmpty();
+            boolean hasRtfm = false;
+            for (MarkdownDocumentChunker.Chunk chunk : chunks) {
+                String body = chunk.text().replaceFirst("^\\*\\*上下文\\*\\*:.*?\n\n", "").strip();
+                String meaningful = body.replaceAll("(?m)^#{1,6}\\s+.*$", "")
+                        .replaceAll("</?[a-zA-Z][^>]*>", "")
+                        .strip();
+                assertThat(meaningful)
+                        .as("chunk '%s' 不应只有标题/锚点而无实质正文", chunk.contextPrefix())
+                        .isNotEmpty();
+                if (chunk.text().contains("RTFM 和 STFW")) {
+                    hasRtfm = true;
+                }
+            }
+            assertThat(hasRtfm).as("应产出包含 RTFM 正文的 chunk").isTrue();
+        }
+    }
+
+    // ==================== 长列表切片测试 ====================
+
+    @Nested
+    @DisplayName("引导句 + 无空行长列表的切片")
+    class ListChunkingTest {
+
+        private static final String LIST_TITLE = "### 使用易于读取且标准的文件格式发送问题";
+        private static final String PREAMBLE =
+                "如果你人为地将问题搞得难以阅读，它多半会被忽略，人们更愿读易懂的问题，所以：";
+
+        private String buildListMarkdown(int itemCount) {
+            StringBuilder sb = new StringBuilder();
+            sb.append("## 当你提问时\n\n")
+                    .append(LIST_TITLE).append("\n\n")
+                    .append(PREAMBLE).append("\n\n");
+            for (int i = 1; i <= itemCount; i++) {
+                sb.append("- 第").append(i).append("项要求：")
+                        .append("请保持这一条列表项的完整性，".repeat(6))
+                        .append("结尾标记").append(i).append("。\n");
+            }
+            return sb.toString();
+        }
+
+        @Test
+        @DisplayName("长列表应按列表项边界切分，引导句不单独成片")
+        void shouldSplitLongListByItemBoundary() {
+            MarkdownDocumentChunker chunker = createChunker(100, 400, 0);
+            List<MarkdownDocumentChunker.Chunk> chunks = chunker.chunk(buildListMarkdown(6));
+
+            assertThat(chunks.size()).isGreaterThan(1);
+            for (MarkdownDocumentChunker.Chunk chunk : chunks) {
+                String body = chunk.body().replaceAll("(?m)^#{1,6}\\s+.*$", "").strip();
+                assertThat(body).as("不应出现空正文").isNotEmpty();
+                assertThat(body).as("引导句不应单独成片").isNotEqualTo(PREAMBLE);
+                if (!body.startsWith(PREAMBLE)) {
+                    assertThat(body)
+                            .as("除含引导句的首片外，每片都应从完整列表项开始: %s", body)
+                            .startsWith("- 第");
+                }
+            }
+            // 每个列表项的开头与结尾必须落在同一片，保证项不被从中间切断
+            for (int i = 1; i <= 6; i++) {
+                String head = "第" + i + "项要求";
+                String tail = "结尾标记" + i + "。";
+                boolean intact = chunks.stream().anyMatch(c ->
+                        c.text().contains(head) && c.text().contains(tail));
+                assertThat(intact).as("列表项 %d 被切断了", i).isTrue();
+            }
+        }
+
+        @Test
+        @DisplayName("单项自身超长时，短引导句应并入第一个分片")
+        void shouldMergeShortPreambleIntoFirstSplitChunk() {
+            String longItem = "- 唯一的长列表项："
+                    + "这一句话会被反复拼接以制造超长列表项。".repeat(45) + "最终结尾。";
+            String markdown = "## 当你提问时\n\n" + LIST_TITLE + "\n\n"
+                    + PREAMBLE + "\n\n" + longItem + "\n";
+
+            MarkdownDocumentChunker chunker = createChunker(100, 400, 0);
+            List<MarkdownDocumentChunker.Chunk> chunks = chunker.chunk(markdown);
+
+            assertThat(chunks.size()).isGreaterThan(1);
+            for (MarkdownDocumentChunker.Chunk chunk : chunks) {
+                String body = chunk.body().replaceAll("(?m)^#{1,6}\\s+.*$", "").strip();
+                assertThat(body).as("引导句不应被 flush 成独立碎片").isNotEqualTo(PREAMBLE);
+            }
+            boolean merged = chunks.stream().anyMatch(c ->
+                    c.text().contains(PREAMBLE) && c.text().contains("唯一的长列表项"));
+            assertThat(merged).as("引导句应与长列表项的第一个分片在一起").isTrue();
+        }
+
+        @Test
+        @DisplayName("重叠不应导致同一片内标题行重复")
+        void shouldNotDuplicateHeadingWhenOverlap() {
+            MarkdownDocumentChunker chunker = createChunker(100, 400, 50);
+            List<MarkdownDocumentChunker.Chunk> chunks = chunker.chunk(buildListMarkdown(6));
+
+            assertThat(chunks).isNotEmpty();
+            for (MarkdownDocumentChunker.Chunk chunk : chunks) {
+                int first = chunk.text().indexOf(LIST_TITLE);
+                if (first >= 0) {
+                    assertThat(chunk.text().indexOf(LIST_TITLE, first + 1))
+                            .as("同一片内标题行不应重复出现")
+                            .isEqualTo(-1);
+                }
+            }
+        }
+    }
+
+    // ==================== 代码围栏标题识别测试 ====================
+
+    @Nested
+    @DisplayName("代码围栏内的 # 不应被识别为标题")
+    class CodeFenceHeadingTest {
+
+        @Test
+        @DisplayName("vim 提交信息中的 # 注释不应拆出伪标题 Section")
+        void shouldIgnoreHashCommentInsideFence() {
+            String markdown = """
+                    ## 修改提交信息
+
+                    ```vim
+                    # Please enter the commit message for your changes.
+                    # with '#' will be ignored, and an empty message aborts the commit.
+                    # rebase in progress; onto 8074d12
+                    #	modified:   README.md
+                    ```
+
+                    上面是 vim 的提交信息编辑界面。
+                    """;
+
+            MarkdownDocumentChunker chunker = createChunker(1, 500, 0);
+            List<MarkdownDocumentChunker.Section> roots = chunker.parseSections(markdown);
+
+            assertThat(roots).hasSize(1);
+            MarkdownDocumentChunker.Section section = roots.get(0);
+            assertThat(section.title).isEqualTo("## 修改提交信息");
+            assertThat(section.children).isEmpty();
+            assertThat(section.content).contains("Please enter the commit message");
+            assertThat(section.content).contains("modified:   README.md");
+        }
+
+        @Test
+        @DisplayName("波浪号围栏内的 # 同样不应被识别为标题")
+        void shouldIgnoreHashCommentInsideTildeFence() {
+            String markdown = """
+                    ## 命令说明
+
+                    ~~~
+                    # 这是一行 shell 注释
+                    # Commands:
+                    ~~~
+
+                    正文结束。
+                    """;
+
+            MarkdownDocumentChunker chunker = createChunker(1, 500, 0);
+            List<MarkdownDocumentChunker.Section> roots = chunker.parseSections(markdown);
+
+            assertThat(roots).hasSize(1);
+            assertThat(roots.get(0).title).isEqualTo("## 命令说明");
+            assertThat(roots.get(0).children).isEmpty();
+        }
+
+        @Test
+        @DisplayName("围栏闭合后的真实标题仍应被识别")
+        void shouldStillRecognizeHeadingAfterFenceClosed() {
+            String markdown = """
+                    ## 第一节
+
+                    ```sh
+                    # 注释行
+                    ```
+
+                    ## 第二节
+
+                    第二节正文。
+                    """;
+
+            MarkdownDocumentChunker chunker = createChunker(1, 500, 0);
+            List<MarkdownDocumentChunker.Section> roots = chunker.parseSections(markdown);
+
+            assertThat(roots).hasSize(2);
+            assertThat(roots.get(0).title).isEqualTo("## 第一节");
+            assertThat(roots.get(1).title).isEqualTo("## 第二节");
+        }
+
+        @Test
+        @DisplayName("围栏未闭合时应吞掉后续内容，不识别其中的伪标题")
+        void shouldIgnoreHeadingsWhenFenceNeverClosed() {
+            String markdown = """
+                    ## 第一节
+
+                    ```sh
+                    # Commands:
+                    ## 这不是标题
+                    """;
+
+            MarkdownDocumentChunker chunker = createChunker(1, 500, 0);
+            List<MarkdownDocumentChunker.Section> roots = chunker.parseSections(markdown);
+
+            assertThat(roots).hasSize(1);
+            assertThat(roots.get(0).title).isEqualTo("## 第一节");
+            assertThat(roots.get(0).children).isEmpty();
+        }
+
+        @Test
+        @DisplayName("切片后上下文前缀与正文不应出现代码块内的 # 注释")
+        void shouldNotLeakFenceCommentIntoContextPrefix() {
+            String markdown = """
+                    ## 修改提交信息
+
+                    ```vim
+                    # Please enter the commit message for your changes.
+                    # with '#' will be ignored, and an empty message aborts the commit.
+                    # rebase in progress; onto 8074d12
+                    #	modified:   README.md
+                    #	modified:   app.js
+                    ```
+
+                    上面是 vim 的提交信息编辑界面，按 Esc 后输入 :wq 保存退出。
+                    """;
+
+            MarkdownDocumentChunker chunker = createChunker(1, 500, 0, 1_000_000);
+            List<MarkdownDocumentChunker.Chunk> chunks = chunker.chunk(markdown);
+
+            assertThat(chunks).isNotEmpty();
+            assertThat(chunks).hasSize(1);
+            MarkdownDocumentChunker.Chunk chunk = chunks.get(0);
+            assertThat(chunk.contextPrefix()).isEqualTo("修改提交信息");
+            assertThat(chunk.text()).contains("Please enter the commit message");
+            assertThat(chunk.text()).doesNotContain("**上下文**: #");
         }
     }
 

@@ -29,6 +29,9 @@ public class EvalRunDetailVO {
     private EvalRunConfig configSnapshot;
     private Map<String, String> paramSnapshot;
     private EvalMetricsSummary metricsSummary;
+    private Boolean isRelease;
+    private String versionLabel;
+    private String configHash;
     private LocalDateTime startedAt;
     private LocalDateTime finishedAt;
     private LocalDateTime createdAt;

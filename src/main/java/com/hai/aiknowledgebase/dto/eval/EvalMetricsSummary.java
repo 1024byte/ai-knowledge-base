@@ -18,16 +18,43 @@ import java.util.Map;
 @AllArgsConstructor
 public class EvalMetricsSummary {
 
+    /** 文档级指标，覆盖全部成功 Case */
     private Map<String, Double> hitRate;
     private Map<String, Double> recall;
     private Map<String, Double> precision;
     private Double mrr;
     private Map<String, Double> ndcg;
 
+    /** 切片级指标，仅统计有 relevantChunkIds 的成功 Case */
+    private Map<String, Double> chunkHitRate;
+    private Map<String, Double> chunkRecall;
+    private Map<String, Double> chunkPrecision;
+    private Double chunkMrr;
+    private Map<String, Double> chunkNdcg;
+
+    /** 切片级标注覆盖情况 */
+    private Integer chunkAnnotatedCount;
+    private Integer documentLevelCount;
+
+    /**
+     * 内容级指标（多标签 + 子串匹配），仅统计有证据切片标注的成功 Case。
+     * 与切片级并行展示：切片级要求 chunk_id 精确相等，内容级允许命中重叠副本。
+     */
+    private Map<String, Double> contentHitRate;
+    private Map<String, Double> contentRecall;
+    private Map<String, Double> contentPrecision;
+    private Double contentMrr;
+    private Map<String, Double> contentNdcg;
+
     /** 成功 Case 平均耗时（含改写） */
     private Long avgMs;
     private Long p50Ms;
     private Long p95Ms;
+
+    /** 分阶段耗时：key 为 rewrite / vector / bm25 / rerank，未启用的阶段不出现 */
+    private Map<String, Long> stageAvgMs;
+    private Map<String, Long> stageP50Ms;
+    private Map<String, Long> stageP95Ms;
 
     /** 执行了查询改写流程的 Case 占比 */
     private Double rewriteAppliedRate;

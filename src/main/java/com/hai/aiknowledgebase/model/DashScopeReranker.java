@@ -37,6 +37,8 @@ public class DashScopeReranker {
     private static final String DEFAULT_MODEL = "gte-rerank-v2";
     private static final int DEFAULT_TIMEOUT_MS = 15000;
     private static final int DEFAULT_DOC_MAX_CHARS = 256;
+    /** OpenAI 风格多模态重排接口（/rerank/multimodal）的单请求文档上限 */
+    private static final int MULTIMODAL_MAX_DOCS = 25;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final HttpClient httpClient = HttpClient.newBuilder()
@@ -62,24 +64,29 @@ public class DashScopeReranker {
         }
         String endpoint = resolveEndpoint(profile.getBaseUrl());
         String model = isBlank(profile.getModelName()) ? DEFAULT_MODEL : profile.getModelName();
+        boolean openAiStyle = isOpenAiStyle(endpoint);
 
         // 云端精排按 token 计费，送入前按 rerank.docMaxChars 截断单条文本（与本地 ONNX 口径一致）
         int docMaxChars = paramValueProvider.getInt("rerank.docMaxChars", DEFAULT_DOC_MAX_CHARS);
-        List<String> payloadDocs = new ArrayList<>(docs.size());
-        for (String doc : docs) {
-            payloadDocs.add(truncate(doc, docMaxChars));
+        int payloadSize = openAiStyle ? Math.min(docs.size(), MULTIMODAL_MAX_DOCS) : docs.size();
+        if (payloadSize < docs.size()) {
+            log.warn("多模态重排接口单请求上限 {} 条，已截断: {} -> {}",
+                    MULTIMODAL_MAX_DOCS, docs.size(), payloadSize);
+        }
+        List<String> payloadDocs = new ArrayList<>(payloadSize);
+        for (int i = 0; i < payloadSize; i++) {
+            payloadDocs.add(truncate(docs.get(i), docMaxChars));
         }
 
-        Map<String, Object> input = new LinkedHashMap<>();
-        input.put("query", query);
-        input.put("documents", payloadDocs);
-        Map<String, Object> parameters = new LinkedHashMap<>();
-        parameters.put("return_documents", false);
-        parameters.put("top_n", docs.size());
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("model", model);
-        body.put("input", input);
-        body.put("parameters", parameters);
+        Map<String, Object> body;
+        if (!openAiStyle) {
+            body = buildNativeBody(model, query, payloadDocs);
+        } else if (isMultimodalEndpoint(endpoint)) {
+            body = buildOpenAiStyleBody(model, query, payloadDocs);
+        } else {
+            // moark /v1/rerank 等句子重排接口：query 为字符串、documents 为字符串数组
+            body = buildCohereStyleBody(model, query, payloadDocs);
+        }
 
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(endpoint))
@@ -108,10 +115,64 @@ public class DashScopeReranker {
         }
         JsonNode root = objectMapper.readTree(response.body());
         int totalTokens = root.path("usage").path("total_tokens").asInt(-1);
-        log.info("DashScope Rerank 完成: model={}, docs={}, docMaxChars={}, totalTokens={}, cost={}ms",
-                model, docs.size(), docMaxChars, totalTokens, cost);
+        log.info("云端 Rerank 完成: style={}, model={}, docs={}, docMaxChars={}, totalTokens={}, cost={}ms",
+                openAiStyle ? "openai" : "dashscope", model, payloadDocs.size(), docMaxChars, totalTokens, cost);
         recordUsage(profile, model, payloadDocs, totalTokens, cost);
-        return parseResults(root, docs);
+        return openAiStyle ? parseOpenAiStyle(root, docs, payloadDocs.size()) : parseResults(root, docs);
+    }
+
+    /** DashScope 原生 text-rerank 请求体。 */
+    private Map<String, Object> buildNativeBody(String model, String query, List<String> payloadDocs) {
+        Map<String, Object> input = new LinkedHashMap<>();
+        input.put("query", query);
+        input.put("documents", payloadDocs);
+        Map<String, Object> parameters = new LinkedHashMap<>();
+        parameters.put("return_documents", false);
+        parameters.put("top_n", payloadDocs.size());
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("model", model);
+        body.put("input", input);
+        body.put("parameters", parameters);
+        return body;
+    }
+
+    /**
+     * OpenAI 风格重排请求体：{@code query} 与 {@code documents} 均为对象结构，
+     * {@code return_documents} 位于顶层，且没有 {@code parameters} / {@code top_n}。
+     */
+    private Map<String, Object> buildOpenAiStyleBody(String model, String query, List<String> payloadDocs) {
+        Map<String, Object> queryPayload = new LinkedHashMap<>();
+        queryPayload.put("text", query == null ? "" : query);
+        List<Map<String, Object>> documentsPayload = new ArrayList<>(payloadDocs.size());
+        for (String doc : payloadDocs) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("text", doc == null ? "" : doc);
+            documentsPayload.add(item);
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("model", model);
+        body.put("query", queryPayload);
+        body.put("documents", documentsPayload);
+        body.put("return_documents", false);
+        return body;
+    }
+
+    /**
+     * Cohere / 句子重排风格请求体（如 moark {@code /v1/rerank}）：
+     * {@code query} 为纯字符串、{@code documents} 为字符串数组，{@code top_n} 位于顶层。
+     */
+    private Map<String, Object> buildCohereStyleBody(String model, String query, List<String> payloadDocs) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("model", model);
+        body.put("query", query == null ? "" : query);
+        body.put("documents", payloadDocs);
+        body.put("top_n", payloadDocs.size());
+        return body;
+    }
+
+    /** 是否为多模态重排接口（/rerank/multimodal）：其 query/documents 需包装为 {text} 对象。 */
+    private boolean isMultimodalEndpoint(String endpoint) {
+        return endpoint.contains("multimodal");
     }
 
     /**
@@ -158,16 +219,61 @@ public class DashScopeReranker {
         return reranked;
     }
 
+    /**
+     * 解析 OpenAI 风格重排响应：根级数组 {@code [{index, document, score}]}。
+     *
+     * <p>部分实现的 {@code index} 从 1 开始（接口示例中单条文档返回 index=1）。
+     * 0 基的合法上限是 {@code sentCount-1}，因此一旦出现等于 {@code sentCount} 的 index
+     * 即判定为 1 基并整体左移，避免所有候选错位一位导致精排排序整体失效。</p>
+     */
+    private List<RerankResult> parseOpenAiStyle(JsonNode root, List<String> docs, int sentCount) {
+        JsonNode results = root.isArray() ? root : root.path("results");
+        int offset = detectIndexBase(results, sentCount);
+        List<RerankResult> reranked = new ArrayList<>();
+        for (JsonNode node : results) {
+            int index = node.path("index").asInt(-1) - offset;
+            if (index < 0 || index >= docs.size()) {
+                continue;
+            }
+            double score = node.has("score")
+                    ? node.path("score").asDouble(0.0)
+                    : node.path("relevance_score").asDouble(0.0);
+            reranked.add(new RerankResult(index, docs.get(index), score));
+        }
+        reranked.sort(Comparator.comparingDouble(RerankResult::getScore).reversed());
+        return reranked;
+    }
+
+    /** 探测响应 index 的起始基准：出现等于发送条数的 index 说明是 1 基，需要整体减 1。 */
+    private int detectIndexBase(JsonNode results, int sentCount) {
+        if (sentCount <= 0) {
+            return 0;
+        }
+        for (JsonNode node : results) {
+            if (node.path("index").asInt(-1) >= sentCount) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+
     private String resolveEndpoint(String baseUrl) {
         if (isBlank(baseUrl)) {
             return DEFAULT_ENDPOINT;
         }
         String url = baseUrl.trim();
-        if (url.contains("/services/rerank")) {
+        // baseUrl 已是完整重排路径（原生 /services/rerank 或 OpenAI 风格 /rerank/xxx）时直接使用，
+        // 否则会拼成 .../rerank/multimodal/api/v1/services/rerank/... 这种必然 404 的地址
+        if (url.contains("/services/rerank") || isOpenAiStyle(url)) {
             return url;
         }
         return url.endsWith("/") ? url + "api/v1/services/rerank/text-rerank/text-rerank"
                 : url + "/api/v1/services/rerank/text-rerank/text-rerank";
+    }
+
+    /** 是否为 OpenAI 风格独立重排接口（如 /v1/rerank/multimodal），区别于 DashScope 原生 text-rerank 路径。 */
+    private boolean isOpenAiStyle(String endpoint) {
+        return endpoint.contains("/rerank") && !endpoint.contains("/services/rerank");
     }
 
     private static String abbreviate(String text) {

@@ -354,12 +354,11 @@ public class GenericDocumentChunker {
 
             int paraTokens = tokenEstimator.estimateTokenCountInText(para);
 
-            // 单段超预算：用剩余预算截断，不再整段带入
+            // 单段超预算：优先按句子边界回退截取，避免重叠起点落在句子中间
             if (paraTokens > targetTokens) {
                 int remain = targetTokens - tokens;
                 if (remain <= 0) break;
-                String truncated = TextTokenUtils.truncateTailByTokens(
-                        para, remain, tokenEstimator);
+                String truncated = extractTailBySentences(para, remain);
                 if (!truncated.isEmpty()) {
                     if (tail.length() == 0) {
                         tail.insert(0, truncated);
@@ -380,6 +379,43 @@ public class GenericDocumentChunker {
                 tail.insert(0, para + "\n\n");
             }
             tokens += paraTokens;
+        }
+        return tail.toString().strip();
+    }
+
+    /**
+     * <h3>按句子边界从段尾提取重叠内容</h3>
+     *
+     * <p>修复「重叠起点落在句子中间」：从段尾逐句向前累加，预算不足时停止，
+     * 保证重叠前缀始终以完整句开头。只有单句本身超过预算（极长无标点文本）时
+     * 才退化为 token 级截断。</p>
+     *
+     * @param paragraph    超长段落
+     * @param targetTokens 剩余可用的重叠 token 预算
+     * @return 以完整句开头的重叠文本
+     */
+    private String extractTailBySentences(String paragraph, int targetTokens) {
+        List<String> sentences = splitSentences(paragraph);
+        if (sentences.isEmpty()) {
+            return TextTokenUtils.truncateTailByTokens(paragraph, targetTokens, tokenEstimator);
+        }
+        StringBuilder tail = new StringBuilder();
+        int tokens = 0;
+        for (int i = sentences.size() - 1; i >= 0; i--) {
+            String sentence = sentences.get(i);
+            int sentenceTokens = tokenEstimator.estimateTokenCountInText(sentence);
+            if (sentenceTokens > targetTokens) {
+                // 单句超预算：无句边界可用，只能按 token 截断（极少见）
+                if (tail.length() == 0) {
+                    return TextTokenUtils.truncateTailByTokens(sentence, targetTokens, tokenEstimator);
+                }
+                break;
+            }
+            if (tokens + sentenceTokens > targetTokens) {
+                break;
+            }
+            tail.insert(0, sentence);
+            tokens += sentenceTokens;
         }
         return tail.toString().strip();
     }

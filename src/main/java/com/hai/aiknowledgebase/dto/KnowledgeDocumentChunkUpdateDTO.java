@@ -14,8 +14,6 @@ import lombok.AllArgsConstructor;
  * <ul>
  *   <li>{@code contextPrefix}：层级路径（如 "第一章 > 1.1 概述"）</li>
  *   <li>{@code contentType}：内容类型（text/code/table）</li>
- *   <li>{@code parentText}：父级段落全文</li>
- *   <li>{@code parentStart}/{@code parentEnd}：父级段落边界索引</li>
  * </ul>
  * <p>{@code tokenCount} 由服务端根据修改后的文本自动重算，前端无需传入。</p>
  */
@@ -32,13 +30,4 @@ public class KnowledgeDocumentChunkUpdateDTO {
 
     /** 内容类型：text/code/table（null 表示不修改） */
     private String contentType;
-
-    /** 父级段落全文（null 表示不修改） */
-    private String parentText;
-
-    /** 父级段落起始 chunk 索引（null 表示不修改） */
-    private Integer parentStart;
-
-    /** 父级段落结束 chunk 索引（null 表示不修改） */
-    private Integer parentEnd;
 }

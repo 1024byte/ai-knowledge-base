@@ -79,9 +79,8 @@ public class KnowledgeDocumentChunksVO {
          * <h4>附加元数据</h4>
          * <table>
          *   <tr><th>Key</th><th>说明</th></tr>
-         *   <tr><td>parent_text</td><td>父级段落全文</td></tr>
-         *   <tr><td>parent_start</td><td>父级起始 chunk 索引</td></tr>
-         *   <tr><td>parent_end</td><td>父级结束 chunk 索引</td></tr>
+         *   <tr><td>parent_index</td><td>所属父块序号（同序号的切片会在 Auto-Merging 时合并回父块）</td></tr>
+         *   <tr><td>parent_chunk_id</td><td>所属父块主键（已入库片段才有值）</td></tr>
          *   <tr><td>content_type</td><td>内容类型（code/table/text）</td></tr>
          * </table>
          */

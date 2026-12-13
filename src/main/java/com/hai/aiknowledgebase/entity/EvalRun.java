@@ -51,6 +51,16 @@ public class EvalRun {
     private Long avgMs;
     private Long totalMs;
     private String errorMessage;
+
+    /** 是否为正式发布运行 */
+    private Boolean isRelease;
+
+    /** 发布版本号，如 v1.2.0 */
+    private String versionLabel;
+
+    /** config_snapshot 稳定序列化后的 MD5，用于同配置趋势过滤 */
+    private String configHash;
+
     private Long createdBy;
     private String createdByName;
     private LocalDateTime startedAt;

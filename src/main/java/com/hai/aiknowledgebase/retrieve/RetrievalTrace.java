@@ -18,6 +18,8 @@ public class RetrievalTrace {
     private final Long vectorMs;
     private final Long bm25Ms;
     private final Long rerankMs;
+    /** BM25 原始候选数（Top-K 截断后、阈值过滤前） */
+    private final int rawBm25Count;
     /** 本次是否实际执行了 Rerank 精排（候选非空且精排成功） */
     private final boolean rerankApplied;
     /** 本次实际生效的精排候选上限（请求覆盖 > 参数管理 > yml） */
@@ -28,7 +30,7 @@ public class RetrievalTrace {
                           List<RankedResult> fusion,
                           List<RerankedResult> rerank,
                           Long vectorMs, Long bm25Ms, Long rerankMs,
-                          boolean rerankApplied, int rerankMaxDocs) {
+                          int rawBm25Count, boolean rerankApplied, int rerankMaxDocs) {
         this.vector = vector;
         this.bm25 = bm25;
         this.fusion = fusion;
@@ -36,6 +38,7 @@ public class RetrievalTrace {
         this.vectorMs = vectorMs;
         this.bm25Ms = bm25Ms;
         this.rerankMs = rerankMs;
+        this.rawBm25Count = rawBm25Count;
         this.rerankApplied = rerankApplied;
         this.rerankMaxDocs = rerankMaxDocs;
     }
@@ -47,6 +50,7 @@ public class RetrievalTrace {
     public Long getVectorMs() { return vectorMs; }
     public Long getBm25Ms() { return bm25Ms; }
     public Long getRerankMs() { return rerankMs; }
+    public int getRawBm25Count() { return rawBm25Count; }
     public boolean isRerankApplied() { return rerankApplied; }
     public int getRerankMaxDocs() { return rerankMaxDocs; }
 }

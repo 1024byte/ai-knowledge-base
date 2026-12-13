@@ -6,7 +6,6 @@ import com.hai.aiknowledgebase.exception.BusinessException;
 import com.hai.aiknowledgebase.model.RerankResult;
 import com.hai.aiknowledgebase.model.Reranker;
 import com.hai.aiknowledgebase.service.ParamValueProvider;
-import com.hai.aiknowledgebase.service.ParentContextExpander;
 import dev.langchain4j.data.segment.TextSegment;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -26,8 +25,7 @@ import java.util.stream.Collectors;
 /**
  * <h2>检索协调器</h2>
  *
- * <p>负责编排「混合检索 → 排除词过滤 → Rerank 精排 → 阈值过滤 → 父上下文扩展」
- * 的完整链路。父上下文扩展放在精排之后，避免 parent_text 过长被 Reranker 截断。
+ * <p>负责编排「混合检索 → 排除词过滤 → Rerank 精排 → 阈值过滤」的完整链路。
  * 底层检索原语与事后处理分别委托给独立组件：</p>
  * <ul>
  *   <li>{@link VectorRetriever}：向量语义检索</li>
@@ -42,7 +40,7 @@ import java.util.stream.Collectors;
  *   <li>{@link #retrieveSegments}：生产链路（智慧问答）</li>
  *   <li>{@link #retrieveWithTrace}：召回测试链路，额外采集分路结果与耗时</li>
  * </ul>
- * <p>两条入口共用同一套阶段实现（父上下文扩展、排除词过滤、降权、跨库重排），
+ * <p>两条入口共用同一套阶段实现（排除词过滤、降权、跨库重排），
  * 保证观测结果与生产行为一致。</p>
  */
 @Slf4j
@@ -64,9 +62,6 @@ public class RetrievalCoordinator {
 
     /** 精排提供者（本地 ONNX / 云端按配置分发），对检索结果精排 */
     private final Reranker reranker;
-
-    /** 父上下文扩展器，用入库时预计算的 parent_text 替换 chunk 文本 */
-    private final ParentContextExpander parentContextExpander;
 
     /** 阈值配置 */
     private final ThresholdsConfig thresholdsConfig;
@@ -129,15 +124,13 @@ public class RetrievalCoordinator {
         // 动态参数全部按全局作用域读取（param 优先，yml/硬编码兜底）
         boolean rerankEnabled = paramValueProvider.getBoolean(
                 "rerank.enabled", reranker.isEnabled());
-        boolean parentContextEnabled = paramValueProvider.getBoolean(
-                "retrieval.parentContextEnabled", true);
         // 精排候选上限与超时：参数管理可热更，yml 兜底
         int rerankMaxDocs = paramValueProvider.getInt(
                 "rerank.maxDocs", reranker.getMaxDocs());
         long rerankTimeoutMs = paramValueProvider.getInt(
                 "rerank.timeoutMs", (int) reranker.getTimeoutMs());
-        log.info("开始检索，用户查询: {} | topK: {} | minScore: {} | 扩展词: {} | 排除词: {} | kbIds: {} | rerankEnabled: {} | parentContextEnabled: {} | rerankMaxDocs: {} | rerankTimeoutMs: {}",
-                userQuery, topK, effectiveMinScore, expandKeywords, excludeKeywords, kbIds, rerankEnabled, parentContextEnabled, rerankMaxDocs, rerankTimeoutMs);
+        log.info("开始检索，用户查询: {} | topK: {} | minScore: {} | 扩展词: {} | 排除词: {} | kbIds: {} | rerankEnabled: {} | rerankMaxDocs: {} | rerankTimeoutMs: {}",
+                userQuery, topK, effectiveMinScore, expandKeywords, excludeKeywords, kbIds, rerankEnabled, rerankMaxDocs, rerankTimeoutMs);
 
         // ===== 阶段1：混合检索（主路径）=====
         // 参数已全局化，多库直接一次混合检索，不再按参数指纹拆库分组
@@ -158,11 +151,7 @@ public class RetrievalCoordinator {
     /**
      * <h3>统一后处理</h3>
      *
-     * <p>顺序固定为：排除关键词过滤 → Cross-Encoder Rerank → 最终重排序 →
-     * 分数阈值过滤 → 父上下文扩展。</p>
-     *
-     * <p>父上下文扩展放在最后，避免 parent_text 过长被 Reranker 的 max-seq-length 截断，
-     * 同时只扩展最终结果，减少 token 与耗时。</p>
+     * <p>顺序固定为：排除关键词过滤 → Cross-Encoder Rerank → 最终重排序 → 分数阈值过滤。</p>
      *
      * @param allResults      候选片段（混合检索或跨子查询合并结果）
      * @param query           用于精排的查询文本
@@ -175,8 +164,6 @@ public class RetrievalCoordinator {
                 "rerank.enabled", reranker.isEnabled());
         double rerankMinScore = paramValueProvider.getDouble(
                 "rerank.minScore", reranker.getMinScore());
-        boolean parentContextEnabled = paramValueProvider.getBoolean(
-                "retrieval.parentContextEnabled", true);
         int rerankMaxDocs = paramValueProvider.getInt(
                 "rerank.maxDocs", reranker.getMaxDocs());
         int rerankCandidateCount = paramValueProvider.getInt("rerank.candidateCount", 0);
@@ -216,13 +203,6 @@ public class RetrievalCoordinator {
 
         // ===== 阶段4：分数阈值过滤 =====
         allResults = rerankOrchestrator.filterByMinScore(allResults, rerankMinScore);
-
-        // ===== 阶段5：父上下文扩展 =====
-        if (parentContextEnabled) {
-            allResults = parentContextExpander.expand(allResults);
-        } else {
-            log.debug("父上下文扩展已关闭（retrieval.parentContextEnabled=false），跳过 parent_text 替换");
-        }
 
         log.info("最终返回 {} 个片段", allResults.size());
         return allResults;
@@ -521,9 +501,8 @@ public class RetrievalCoordinator {
                 "retrieval.hybridEnabled", rankFusion.isHybridEnabled());
         if (!hybridEnabled || chunkIndexManager.getKeywordIndex().size() == 0) {
             log.info("混合检索已关闭（hybridEnabled={}）或关键词索引为空，降级为纯向量检索", hybridEnabled);
-            return vectorRetriever.vectorSearchRanked(query, topK, kbIds).stream()
-                    .filter(r -> r.getScore() >= minVectorScore)
-                    .collect(Collectors.toList());
+            return softFilterByScore(vectorRetriever.vectorSearchRanked(query, topK, kbIds),
+                    minVectorScore, topK);
         }
 
         // 并行发起两路检索：向量路径 + 关键词路径
@@ -532,6 +511,7 @@ public class RetrievalCoordinator {
         CompletableFuture<List<RankedResult>> keywordFuture =
                 CompletableFuture.supplyAsync(() -> keywordRetriever.keywordSearchRanked(query, topK, kbIds));
 
+        // 混合检索保持严格阈值过滤：回填的低分片段会进入 RRF 并抬高已召回排序，导致原本靠前的片段被挤出
         List<RankedResult> vectorResults = vectorFuture.join().stream()
                 .filter(r -> r.getScore() >= minVectorScore)
                 .collect(Collectors.toList());
@@ -554,15 +534,15 @@ public class RetrievalCoordinator {
      * <p>将向量 / BM25 单路检索、RRF 融合、Rerank 精排统一编排在本服务内，
      * 复用检索原语与精排能力，避免召回测试独立实现重复逻辑。</p>
      *
-     * <p>hybrid 的融合结果依次经过排除关键词过滤、精排（可选）、阈值过滤，
-     * 最后再做父上下文扩展（parent_text），保证 Reranker 看到的是原始命中 chunk。
+     * <p>hybrid 的融合结果依次经过排除关键词过滤、精排（可选）、阈值过滤。
      * 这样召回测试观测到的检索行为与智慧问答生产链路一致。开启 Rerank 时，
      * 该精排层同样可挂载在 vector / bm25 单路结果之后。</p>
      *
      * @param query           查询文本
      * @param strategy        检索策略：hybrid / vector / bm25
      * @param topK            每路返回数量上限
-     * @param threshold       相似度阈值（0~1）：向量按余弦相似度过滤，BM25 按归一化分数过滤
+     * @param vectorThreshold 向量余弦相似度阈值（0~1）
+     * @param bm25Threshold   BM25 相对分数阈值（0~1），0 表示不过滤
      * @param kbIds           知识库范围（null 表示不过滤）
      * @param documentIds     文档范围（null/空 表示不过滤）
      * @param rrfK            RRF 平滑系数
@@ -575,7 +555,8 @@ public class RetrievalCoordinator {
      * @param rerankStage         Rerank 挂载阶段：fuse_rerank（默认）/ rerank_fuse（实验）
      * @param rerankMaxDocsOverride 本次测试的精排候选上限覆盖（≤0 表示使用参数管理 rerank.maxDocs）
      */
-    public RetrievalTrace retrieveWithTrace(String query, String strategy, int topK, double threshold,
+    public RetrievalTrace retrieveWithTrace(String query, String strategy, int topK,
+                                            double vectorThreshold, double bm25Threshold,
                                             Set<Long> kbIds, Set<Long> documentIds,
                                             int rrfK, boolean enableRerank, double rerankThreshold,
                                             List<String> excludeKeywords,
@@ -590,8 +571,6 @@ public class RetrievalCoordinator {
         // rerank_fuse：两路各自精排后再 RRF（仅 hybrid 实验模式，默认 fuse_rerank）
         boolean rerankFuse = enableRerank && needVector && needBm25 && "rerank_fuse".equals(rerankStage);
         // 动态参数全部按全局作用域读取；rerankMaxDocs 支持请求级覆盖（仅召回测试）
-        boolean parentContextEnabled = paramValueProvider.getBoolean(
-                "retrieval.parentContextEnabled", true);
         // 精排候选上限与超时：请求覆盖 > 全局参数 > yml 兜底
         int rerankMaxDocs = rerankMaxDocsOverride > 0
                 ? rerankMaxDocsOverride
@@ -604,19 +583,20 @@ public class RetrievalCoordinator {
         List<RankedResult> bm25 = new ArrayList<>();
         Long vectorMs = null;
         Long bm25Ms = null;
+        int rawBm25Count = 0;
 
         if (needVector && needBm25) {
             CompletableFuture<TimedResult> vectorFuture = CompletableFuture.supplyAsync(() -> {
                 long start = System.currentTimeMillis();
                 List<RankedResult> r =
-                        traceVectorRetrieve(query, retrieveTopK, kbIds, documentIds, threshold);
+                        traceVectorRetrieve(query, retrieveTopK, kbIds, documentIds, vectorThreshold, false);
                 return new TimedResult(r, System.currentTimeMillis() - start);
             });
             CompletableFuture<TimedResult> bm25Future = CompletableFuture.supplyAsync(() -> {
                 long start = System.currentTimeMillis();
-                List<RankedResult> r =
-                        traceBm25Retrieve(query, retrieveTopK, kbIds, documentIds, threshold);
-                return new TimedResult(r, System.currentTimeMillis() - start);
+                Bm25TraceResult r =
+                        traceBm25Retrieve(query, retrieveTopK, kbIds, documentIds, bm25Threshold);
+                return new TimedResult(r.results, System.currentTimeMillis() - start, r.rawCount);
             });
             TimedResult vr = vectorFuture.join();
             TimedResult br = bm25Future.join();
@@ -624,13 +604,16 @@ public class RetrievalCoordinator {
             vectorMs = vr.elapsedMs;
             bm25 = br.value;
             bm25Ms = br.elapsedMs;
+            rawBm25Count = br.rawCount;
         } else if (needVector) {
             long start = System.currentTimeMillis();
-            vector = traceVectorRetrieve(query, retrieveTopK, kbIds, documentIds, threshold);
+            vector = traceVectorRetrieve(query, retrieveTopK, kbIds, documentIds, vectorThreshold, true);
             vectorMs = System.currentTimeMillis() - start;
         } else {
             long start = System.currentTimeMillis();
-            bm25 = traceBm25Retrieve(query, retrieveTopK, kbIds, documentIds, threshold);
+            Bm25TraceResult r = traceBm25Retrieve(query, retrieveTopK, kbIds, documentIds, bm25Threshold);
+            bm25 = r.results;
+            rawBm25Count = r.rawCount;
             bm25Ms = System.currentTimeMillis() - start;
         }
 
@@ -648,9 +631,8 @@ public class RetrievalCoordinator {
         Long rerankMs = null;
         boolean rerankApplied = false;
         if (rerankFuse) {
-            // 实验模式：两路各自精排（先做排除词过滤），再 RRF 融合，最后降权与父上下文扩展
+            // 实验模式：两路各自精排（先做排除词过滤），再 RRF 融合
             long start = System.currentTimeMillis();
-            // 精排阶段使用原始 chunk；父上下文扩展统一放到精排 / 阈值过滤之后
             List<RankedResult> vectorCandidates =
                     rerankOrchestrator.filterByExcludeKeywords(vector, excludeKeywords);
             List<RankedResult> bm25Candidates =
@@ -663,10 +645,6 @@ public class RetrievalCoordinator {
             List<RankedResult> bm25Reranked = traceRerankToRanked(
                     query, bm25Candidates, rerankThreshold, rerankMaxDocs, rerankTimeoutMs);
             fusion = rankFusion.fuseRanked(vectorReranked, bm25Reranked, retrieveTopK, rrfK);
-            // ===== 父上下文扩展：放在精排 / 融合之后，只扩展最终结果 =====
-            if (parentContextEnabled) {
-                fusion = parentContextExpander.expand(fusion);
-            }
             rerank = toRerankedResults(fusion, vectorReranked, bm25Reranked);
             rerankMs = System.currentTimeMillis() - start;
             rerankApplied = !(vectorReranked.isEmpty() && bm25Reranked.isEmpty());
@@ -676,7 +654,6 @@ public class RetrievalCoordinator {
             }
         } else if (enableRerank) {
             // 通用精排层：hybrid 精排 RRF 融合结果，vector / bm25 精排各自单路结果。
-            // 其余后处理阶段（父上下文扩展 / 排除词过滤）仍仅 hybrid 生效。
             List<RankedResult> rerankInput;
             if (needVector && needBm25) {
                 rerankInput = fusion;
@@ -692,57 +669,101 @@ public class RetrievalCoordinator {
                     rerankMaxDocs, rerankTimeoutMs);
             rerankMs = System.currentTimeMillis() - start;
             rerankApplied = !rerankInput.isEmpty();
-            // ===== 父上下文扩展：hybrid 才生效，放在精排 / 阈值过滤之后 =====
-            if (needVector && needBm25 && parentContextEnabled) {
-                rerank = parentContextExpander.expandReranked(rerank);
-            }
             // rerank 列表保留完整精排结果（经阈值过滤），topN 截断仅作用于 final 列表（RecallTestService 侧）。
             // 这样前端可以在 rerank Tab 看到完整的精排排序分布，而主表 final 只展示 topN。
         } else if (needVector && needBm25) {
             // ===== 跨库重排（对齐生产最终重排序）：Rerank 关闭时按原始向量相似度排序，避免用 RRF 分混排 =====
             fusion = rerankOrchestrator.reorderByRawScore(fusion);
-            // ===== 父上下文扩展：放在重排序之后，只扩展最终结果 =====
-            if (parentContextEnabled) {
-                fusion = parentContextExpander.expand(fusion);
-            }
         }
 
         return new RetrievalTrace(vector, bm25, fusion, rerank, vectorMs, bm25Ms, rerankMs,
-                rerankApplied, rerankMaxDocs);
+                rawBm25Count, rerankApplied, rerankMaxDocs);
     }
 
     private List<RankedResult> traceVectorRetrieve(String query, int topK, Set<Long> kbIds,
-                                                   Set<Long> documentIds, double threshold) {
+                                                   Set<Long> documentIds, double threshold,
+                                                   boolean allowBackfill) {
         try {
-            return vectorRetriever.vectorSearchRanked(query, topK, kbIds, documentIds).stream()
-                    .filter(r -> r.getScore() >= threshold)
-                    .collect(Collectors.toList());
+            List<RankedResult> results =
+                    vectorRetriever.vectorSearchRanked(query, topK, kbIds, documentIds);
+            if (!allowBackfill) {
+                return results.stream()
+                        .filter(r -> r.getScore() >= threshold)
+                        .collect(Collectors.toList());
+            }
+            // 纯向量链路：过滤后不足 topK 时回填，避免正确片段被阈值一刀切掉；
+            // 混合检索不能回填，否则低分片段进入 RRF 会挤掉原本靠前的结果
+            return softFilterByScore(results, threshold, topK);
         } catch (Exception e) {
             log.error("召回测试-向量检索失败: query={}", query, e);
             throw new BusinessException(500, "向量检索失败");
         }
     }
 
-    private List<RankedResult> traceBm25Retrieve(String query, int topK, Set<Long> kbIds,
-                                                 Set<Long> documentIds, double threshold) {
+    /**
+     * <h3>向量阈值软过滤</h3>
+     *
+     * <p>阈值只用于剔除明显噪声：过滤后候选不足 {@code topK} 时，按原分（已降序）回填补齐。
+     * 避免「正确片段仅因几分之差被阈值切掉」导致召回空洞；真正的噪音由后续精排阈值兜底。</p>
+     *
+     * @param results  向量检索结果（已按分数降序）
+     * @param minScore 最低相似度阈值
+     * @param topK     期望保留的候选数量
+     * @return 过滤并按需回填后的结果
+     */
+    private List<RankedResult> softFilterByScore(List<RankedResult> results, double minScore, int topK) {
+        if (results == null || results.isEmpty()) {
+            return new ArrayList<>();
+        }
+        if (minScore <= 0) {
+            return results;
+        }
+        List<RankedResult> filtered = results.stream()
+                .filter(r -> r.getScore() >= minScore)
+                .collect(Collectors.toList());
+        int target = Math.min(Math.max(1, topK), results.size());
+        if (filtered.size() >= target) {
+            return filtered;
+        }
+        List<RankedResult> filled = new ArrayList<>(filtered);
+        for (RankedResult result : results) {
+            if (filled.size() >= target) {
+                break;
+            }
+            if (!filled.contains(result)) {
+                filled.add(result);
+            }
+        }
+        log.info("向量阈值软过滤: 阈值={}, 达标={}, 回填后={}", minScore, filtered.size(), filled.size());
+        return filled;
+    }
+
+    private Bm25TraceResult traceBm25Retrieve(String query, int topK, Set<Long> kbIds,
+                                              Set<Long> documentIds, double bm25Threshold) {
         try {
             List<RankedResult> ranked =
                     keywordRetriever.keywordSearchRanked(query, topK, kbIds, documentIds);
             if (ranked.isEmpty()) {
-                return new ArrayList<>();
+                return new Bm25TraceResult(new ArrayList<>(), 0);
             }
             double maxRawScore = ranked.stream()
                     .mapToDouble(RankedResult::getScore)
                     .max()
                     .orElse(0);
             if (maxRawScore <= 0) {
-                return new ArrayList<>();
+                return new Bm25TraceResult(new ArrayList<>(), ranked.size());
             }
-            // BM25 归一化到 0~1，便于与向量相似度统一阈值口径
-            return ranked.stream()
-                    .map(r -> new RankedResult(r.getSegment(), r.getScore() / maxRawScore))
-                    .filter(r -> r.getScore() >= threshold)
+            // 归一化仅用于分路观测与可选阈值过滤，保留原始 BM25 分供后续原始分排序使用
+            List<RankedResult> normalized = ranked.stream()
+                    .map(r -> new RankedResult(r.getSegment(), r.getScore() / maxRawScore,
+                            null, r.getScore()))
                     .collect(Collectors.toList());
+            List<RankedResult> filtered = bm25Threshold <= 0
+                    ? normalized
+                    : normalized.stream()
+                            .filter(r -> r.getScore() >= bm25Threshold)
+                            .collect(Collectors.toList());
+            return new Bm25TraceResult(filtered, ranked.size());
         } catch (BusinessException e) {
             throw e;
         } catch (Exception e) {
@@ -762,18 +783,22 @@ public class RetrievalCoordinator {
             return new ArrayList<>();
         }
         try {
-            List<String> docTexts = candidates.stream()
-                    .map(r -> r.getSegment().text())
-                    .collect(Collectors.toList());
-            List<RerankResult> rerankResults =
-                    reranker.rerank(query, docTexts, docTexts.size(), maxDocs, timeoutMs);
+            // 与生产链路共用同一套精排编排：标题上下文输入 + 精排分与粗排分融合
+            Map<String, Integer> coarseRanks = new HashMap<>();
+            for (int i = 0; i < candidates.size(); i++) {
+                coarseRanks.putIfAbsent(rankKey(candidates.get(i)), i + 1);
+            }
+            List<RankedResult> reranked =
+                    rerankOrchestrator.rerank(query, candidates, maxDocs, timeoutMs);
             List<RerankedResult> items = new ArrayList<>();
-            for (RerankResult rr : rerankResults) {
-                if (rr.getScore() < rerankThreshold) {
+            for (RankedResult result : reranked) {
+                double logits = result.getRerankScore() == null
+                        ? result.getScore() : result.getRerankScore();
+                if (logits < rerankThreshold) {
                     continue;
                 }
-                RankedResult base = candidates.get(rr.getIndex());
-                items.add(new RerankedResult(base.getSegment(), rr.getScore(), rr.getIndex() + 1));
+                items.add(new RerankedResult(result.getSegment(), logits,
+                        coarseRanks.getOrDefault(rankKey(result), 0)));
             }
             return items;
         } catch (BusinessException e) {
@@ -782,6 +807,15 @@ public class RetrievalCoordinator {
             log.error("召回测试-Rerank重排序失败", e);
             throw new BusinessException(500, "Rerank 重排序失败");
         }
+    }
+
+    /** 精排候选的稳定标识：优先 chunk_id，缺失时回退文本，用于回填粗排位次。 */
+    private String rankKey(RankedResult result) {
+        String chunkId = result.getSegment().metadata().getString("chunk_id");
+        if (chunkId != null && !chunkId.isBlank()) {
+            return "chunk:" + chunkId;
+        }
+        return "text:" + result.getSegment().text();
     }
 
     /**
@@ -798,19 +832,12 @@ public class RetrievalCoordinator {
             return new ArrayList<>();
         }
         try {
-            List<String> docTexts = candidates.stream()
-                    .map(r -> r.getSegment().text())
+            List<RankedResult> reranked =
+                    rerankOrchestrator.rerank(query, candidates, maxDocs, timeoutMs);
+            return reranked.stream()
+                    .filter(r -> (r.getRerankScore() == null ? r.getScore() : r.getRerankScore())
+                            >= rerankThreshold)
                     .collect(Collectors.toList());
-            List<RerankResult> rerankResults =
-                    reranker.rerank(query, docTexts, docTexts.size(), maxDocs, timeoutMs);
-            List<RankedResult> reranked = new ArrayList<>();
-            for (RerankResult rr : rerankResults) {
-                if (rr.getScore() < rerankThreshold) {
-                    continue;
-                }
-                reranked.add(new RankedResult(candidates.get(rr.getIndex()).getSegment(), rr.getScore()));
-            }
-            return reranked;
         } catch (BusinessException e) {
             throw e;
         } catch (Exception e) {
@@ -860,10 +887,27 @@ public class RetrievalCoordinator {
     private static class TimedResult {
         final List<RankedResult> value;
         final long elapsedMs;
+        final int rawCount;
 
         TimedResult(List<RankedResult> value, long elapsedMs) {
+            this(value, elapsedMs, value.size());
+        }
+
+        TimedResult(List<RankedResult> value, long elapsedMs, int rawCount) {
             this.value = value;
             this.elapsedMs = elapsedMs;
+            this.rawCount = rawCount;
+        }
+    }
+
+    /** BM25 分路检索结果及阈值过滤前的原始候选数 */
+    private static class Bm25TraceResult {
+        final List<RankedResult> results;
+        final int rawCount;
+
+        Bm25TraceResult(List<RankedResult> results, int rawCount) {
+            this.results = results;
+            this.rawCount = rawCount;
         }
     }
 }

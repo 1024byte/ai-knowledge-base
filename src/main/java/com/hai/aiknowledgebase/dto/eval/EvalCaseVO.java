@@ -18,6 +18,7 @@ public class EvalCaseVO {
     private Long id;
     private String query;
     private List<Long> relevantDocumentIds;
+    private List<Long> relevantChunkIds;
     private List<DocBrief> relevantDocuments;
     private List<String> tags;
     private Integer sortOrder;

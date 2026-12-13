@@ -87,6 +87,7 @@ public class RecallTestService {
         String strategy = request.getStrategy();
         int topK = request.getTopK();
         double threshold = request.getThreshold();
+        double bm25Threshold = request.getBm25Threshold() == null ? 0.0 : request.getBm25Threshold();
         int rrfK = request.getRrfK() == null ? 60 : request.getRrfK();
         boolean enableRerank = request.isEnableRerank();
         int candidateMultiplier = request.getCandidateMultiplier() == null ? 3 : request.getCandidateMultiplier();
@@ -180,8 +181,9 @@ public class RecallTestService {
                     multiQueryResults == null ? 0 : multiQueryResults.size());
         } else {
             trace = retrievalCoordinator.retrieveWithTrace(
-                    searchQuery, strategy, topK, threshold, kbIds, documentIds, rrfK, enableRerank, rerankThreshold,
-                    excludeKeywords, candidateMultiplier, maxCandidates, topN, rerankStage, rerankMaxDocs);
+                    searchQuery, strategy, topK, threshold, bm25Threshold, kbIds, documentIds,
+                    rrfK, enableRerank, rerankThreshold, excludeKeywords,
+                    candidateMultiplier, maxCandidates, topN, rerankStage, rerankMaxDocs);
         }
 
         // 4. 数据补全：以片段主键为锚点反查 documentId / source / kbName
@@ -233,9 +235,11 @@ public class RecallTestService {
         long totalMs = System.currentTimeMillis() - totalStart;
         int vectorSize = trace == null ? 0 : trace.getVector().size();
         int bm25Size = trace == null ? 0 : trace.getBm25().size();
+        Integer rawBm25Count = trace == null ? null : trace.getRawBm25Count();
+        Integer bm25FilteredCount = trace == null ? null : bm25Size;
 
-        log.info("召回测试完成: query={}, 改写={}, 检索query={}, strategy={}, multiQuery={}, 向量命中={}, BM25命中={}, 融合={}, 重排={}, 精排生效={}, 分数口径={}, 改写耗时={}ms, 总耗时={}ms",
-                query, enableRewrite, searchQuery, strategy, evalMultiQuery, vectorSize, bm25Size,
+        log.info("召回测试完成: query={}, 改写={}, 检索query={}, strategy={}, multiQuery={}, 向量命中={}, BM25原始={}, BM25过滤后={}, 融合={}, 重排={}, 精排生效={}, 分数口径={}, 改写耗时={}ms, 总耗时={}ms",
+                query, enableRewrite, searchQuery, strategy, evalMultiQuery, vectorSize, rawBm25Count, bm25Size,
                 fusionItems.size(), rerankItems.size(), rerankApplied, scoreType, rewriteMs, totalMs);
 
         return RecallTestResponse.builder()
@@ -256,6 +260,8 @@ public class RecallTestService {
                 .totalMs(totalMs)
                 .vectorMs(trace == null ? null : trace.getVectorMs())
                 .bm25Ms(trace == null ? null : trace.getBm25Ms())
+                .rawBm25Count(rawBm25Count)
+                .bm25FilteredCount(bm25FilteredCount)
                 .rerankMs(trace == null ? null : trace.getRerankMs())
                 .rerankApplied(rerankApplied)
                 .rerankMaxDocs(trace == null ? null : trace.getRerankMaxDocs())

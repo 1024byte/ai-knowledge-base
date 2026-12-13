@@ -72,6 +72,12 @@ public class RecallTestResponse {
     /** BM25 检索耗时（毫秒），仅 hybrid 时有值 */
     private Long bm25Ms;
 
+    /** BM25 原始候选数（Top-K 截断后、阈值过滤前）；多查询未展开分路时为 null */
+    private Integer rawBm25Count;
+
+    /** BM25 相对分数阈值过滤后的候选数；多查询未展开分路时为 null */
+    private Integer bm25FilteredCount;
+
     /** Rerank 重排序耗时（毫秒），未开启 Rerank 时为 null */
     private Long rerankMs;
 

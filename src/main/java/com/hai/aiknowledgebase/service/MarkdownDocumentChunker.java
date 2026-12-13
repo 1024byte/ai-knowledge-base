@@ -4,7 +4,6 @@ import dev.langchain4j.model.TokenCountEstimator;
 import lombok.extern.slf4j.Slf4j;
 
 import com.hai.aiknowledgebase.common.TextTokenUtils;
-import com.hai.aiknowledgebase.config.ChunkingConfig;
 
 import java.text.BreakIterator;
 import java.util.*;
@@ -40,6 +39,19 @@ public class MarkdownDocumentChunker {
     /** 匹配 Markdown 标题行：{@code #} 到 {@code ######} 开头 */
     private static final Pattern HEADING_PATTERN = Pattern.compile(
             "^(#{1,6})\\s+(.+)$", Pattern.MULTILINE);
+
+    /**
+     * 匹配代码围栏行：最多 3 个空格缩进 + 3 个以上反引号或波浪号。
+     *
+     * <p>用于在解析标题时跳过代码块内部的行，避免把 shell / vim 输出中的
+     * {@code # 注释} 误识别为 Markdown 标题。</p>
+     */
+    private static final Pattern CODE_FENCE_PATTERN = Pattern.compile(
+            "^( {0,3})(`{3,}|~{3,})(.*)$");
+
+    /** 匹配列表项起始行：{@code -}/{@code *}/{@code +} 或 {@code 1.}/{@code 1)}，允许最多 3 空格缩进 */
+    private static final Pattern LIST_ITEM_PATTERN = Pattern.compile(
+            "^ {0,3}(?:[-*+]|\\d{1,3}[.)])\\s+\\S.*$");
 
     /** 匹配 Markdown 表格：管道符 {@code |} 格式的三行结构（表头 + 分隔行 + 数据行） */
     private static final Pattern TABLE_PATTERN = Pattern.compile(
@@ -104,6 +116,14 @@ public class MarkdownDocumentChunker {
      */
     private final int effectiveMaxTokens;
 
+    /**
+     * 父块（Auto-Merging 合并单元）的 token 上限。
+     *
+     * <p>父块按 Markdown 标题层级划分（优先取语义完整的子树），
+     * 超过该上限时按段落继续拆分，保证合并后拼入 Prompt 的上下文可控。</p>
+     */
+    private final int parentMaxTokens;
+
     /** Token 计数估算器 */
     private final TokenCountEstimator tokenEstimator;
 
@@ -111,10 +131,11 @@ public class MarkdownDocumentChunker {
      * 构造 Markdown 文档切片器。
      */
     public MarkdownDocumentChunker(int minTokens, int maxTokens, int overlapTokens,
-                                   TokenCountEstimator tokenEstimator) {
+                                   int parentMaxTokens, TokenCountEstimator tokenEstimator) {
         this.minTokens = minTokens;
         this.maxTokens = maxTokens;
         this.overlapTokens = overlapTokens;
+        this.parentMaxTokens = Math.max(maxTokens, parentMaxTokens);
         this.tokenEstimator = tokenEstimator;
 
         // 预留重叠空间：切片目标上限 = maxTokens - overlapTokens
@@ -124,118 +145,249 @@ public class MarkdownDocumentChunker {
             candidate = Math.max(minTokens, maxTokens / 2);
         }
         this.effectiveMaxTokens = Math.min(candidate, maxTokens);
-        log.info("切片器初始化: minTokens={}, maxTokens={}, overlapTokens={}, effectiveMaxTokens={}",
-                minTokens, maxTokens, overlapTokens, this.effectiveMaxTokens);
+        log.info("切片器初始化: minTokens={}, maxTokens={}, overlapTokens={}, effectiveMaxTokens={}, parentMaxTokens={}",
+                minTokens, maxTokens, overlapTokens, this.effectiveMaxTokens, this.parentMaxTokens);
     }
 
     // ======================== 主入口 ========================
 
     /**
      * <h3>对 Markdown 文档执行智能切片</h3>
+     *
+     * <p>先按标题层级把文档划分为语义父块（{@code parent_index}），再在每个父块内部切片，
+     * 保证三件事：</p>
+     * <ol>
+     *   <li>重叠不会跨父块，避免把上一章节的尾巴拼到下一章节开头</li>
+     *   <li>同一父块内的子切片共享同一个 {@code parent_index}，供 Auto-Merging 合并回父块</li>
+     *   <li>父块文本不再冗余写入每个子切片，只在入库时按父块存储一次</li>
+     * </ol>
      */
     public List<Chunk> chunk(String markdown) {
         if (markdown == null || markdown.isBlank()) {
             return List.of();
         }
-        // 步骤1：解析 Markdown 标题层级，构建 Section 树
-        List<Section> sections = parseSections(markdown);
-        // 步骤2：栈式迭代遍历 Section 树，生成原始 Chunk 列表
-        List<Chunk> rawChunks = iterativeChunk(sections, "");
-        // 步骤3+4：合并小片段 + 添加重叠
-        List<Chunk> overlappedChunks = applyOverlap(rawChunks);
-        // 步骤5：预计算父上下文
-        computeParentText(overlappedChunks);
+        List<String> parentBlocks = splitIntoParentBlocks(markdown);
+        List<Chunk> chunks = new ArrayList<>();
+        for (int p = 0; p < parentBlocks.size(); p++) {
+            List<Chunk> blockChunks = chunkBlock(parentBlocks.get(p));
+            String parentIndex = String.valueOf(p);
+            for (Chunk chunk : blockChunks) {
+                chunk.metadata().put("parent_index", parentIndex);
+            }
+            chunks.addAll(blockChunks);
+        }
 
-        long hardSplitCount = overlappedChunks.stream().filter(Chunk::hardSplit).count();
+        long hardSplitCount = chunks.stream().filter(Chunk::hardSplit).count();
         if (hardSplitCount > 0) {
-            log.warn("切片完成: {} 个 section → {} 个 chunk，其中 {} 个由硬切产生" +
+            log.warn("切片完成: {} 个父块 → {} 个 chunk，其中 {} 个由硬切产生" +
                             "（原文缺少标点或空行过长，可能切断语义，建议检查文档结构）",
-                    sections.size(), overlappedChunks.size(), hardSplitCount);
+                    parentBlocks.size(), chunks.size(), hardSplitCount);
         } else {
-            log.debug("切片完成: {} 个 section → {} 个原始 chunk → {} 个重叠 chunk",
-                    sections.size(), rawChunks.size(), overlappedChunks.size());
+            log.debug("切片完成: {} 个父块 → {} 个 chunk", parentBlocks.size(), chunks.size());
         }
-        return overlappedChunks;
+        return chunks;
     }
 
-    // ======================== 父上下文计算 ========================
+    /**
+     * 在单个父块内部执行切片：解析 → 迭代切分 → 合并小片段 → 添加重叠。
+     *
+     * <p>重叠只在父块内部生效，因此不会出现跨章节的上下文拼接。</p>
+     */
+    private List<Chunk> chunkBlock(String blockText) {
+        List<Section> sections = parseSections(blockText);
+        List<Chunk> rawChunks = iterativeChunk(sections, "");
+        return applyOverlap(rawChunks);
+    }
 
-    private void computeParentText(List<Chunk> chunks) {
-        int window = ChunkingConfig.PARENT_WINDOW;
+    // ======================== 父块划分 ========================
 
-        String[] sectionKeys = new String[chunks.size()];
-        String currentSection = null;
-        for (int i = 0; i < chunks.size(); i++) {
-            String key = extractTopSectionKey(chunks.get(i).text());
-            if (key != null) {
-                currentSection = key;
-            }
-            sectionKeys[i] = currentSection;
+    /**
+     * <h3>按语义边界把文档划分为父块</h3>
+     *
+     * <p>父块优先取「整棵子树都能装进 parentMaxTokens」的 Section；
+     * 超长 Section 先把自己的正文单独成块，再把子标题下沉继续划分；
+     * 叶子节点超长时按段落边界继续拆分，避免父块无限膨胀。</p>
+     */
+    private List<String> splitIntoParentBlocks(String markdown) {
+        List<String> blocks = new ArrayList<>();
+        List<Section> roots = parseSections(markdown);
+        if (roots.isEmpty()) {
+            blocks.add(markdown.strip());
+            return blocks;
+        }
+        List<String> ancestorHeadings = new ArrayList<>();
+        for (Section root : roots) {
+            collectParentBlocks(root, ancestorHeadings, blocks);
+        }
+        if (blocks.isEmpty()) {
+            blocks.add(markdown.strip());
+        }
+        return blocks;
+    }
+
+    private void collectParentBlocks(Section section, List<String> ancestorHeadings,
+                                     List<String> out) {
+        int totalTokens = section.totalTokenCount(tokenEstimator);
+        if (totalTokens <= parentMaxTokens || section.children.isEmpty()) {
+            addParentBlock(buildBlockText(ancestorHeadings, section.fullText()), out);
+            return;
         }
 
-        for (int i = 0; i < chunks.size(); i++) {
-            String mySection = sectionKeys[i];
+        // 超长 Section：自身有实质正文时单独成块，避免正文只挂在父块上而丢失；
+        // 只有标题/锚点、无实质正文的父节点不单独成块，标题通过 ancestorHeadings 传递给子节点，
+        // 否则会产出只有标题的碎片（如 "## 当你提问时" 下直接跟子标题的场景）。
+        if (hasMeaningfulBody(section.content)) {
+            String ownText = (section.title.isEmpty() ? "" : section.title + "\n") + section.content;
+            addParentBlock(buildBlockText(ancestorHeadings, ownText.strip()), out);
+        }
 
-            int start = i;
-            for (int s = i - 1; s >= 0 && s >= i - window; s--) {
-                if (sectionKeys[s] != null && mySection != null
-                        && !sectionKeys[s].equals(mySection)) {
-                    break;
+        List<String> childAncestors = new ArrayList<>(ancestorHeadings);
+        if (!section.title.isEmpty()) {
+            childAncestors.add(section.title);
+        }
+        for (Section child : section.children) {
+            collectParentBlocks(child, childAncestors, out);
+        }
+    }
+
+    private String buildBlockText(List<String> ancestorHeadings, String body) {
+        if (ancestorHeadings.isEmpty()) {
+            return body == null ? "" : body.strip();
+        }
+        return String.join("\n", ancestorHeadings) + "\n\n" + (body == null ? "" : body.strip());
+    }
+
+    /**
+     * 把候选父块加入结果；超过 parentMaxTokens 时按段落继续拆分，
+     * 每个分段都保留父块的标题行，保证上下文路径不丢失。
+     */
+    private void addParentBlock(String block, List<String> out) {
+        if (block == null || block.isBlank()) {
+            return;
+        }
+        if (tokenEstimator.estimateTokenCountInText(block) <= parentMaxTokens) {
+            out.add(block.strip());
+            return;
+        }
+
+        String[] headerAndBody = splitLeadingHeadings(block);
+        String header = headerAndBody[0];
+        String body = headerAndBody[1];
+        String prefix = header.isEmpty() ? "" : header + "\n\n";
+        int headerTokens = header.isEmpty() ? 0
+                : tokenEstimator.estimateTokenCountInText(prefix);
+        int budget = Math.max(MIN_HARD_SPLIT_TOKENS, parentMaxTokens - headerTokens);
+
+        StringBuilder current = new StringBuilder(prefix);
+        int currentTokens = headerTokens;
+        for (String paragraph : body.split("\n\\s*\\n")) {
+            String para = paragraph.strip();
+            if (para.isEmpty()) {
+                continue;
+            }
+            int paraTokens = tokenEstimator.estimateTokenCountInText(para);
+            if (paraTokens > budget) {
+                if (current.length() > prefix.length()) {
+                    out.add(current.toString().stripTrailing());
                 }
-                start = s;
-            }
-
-            int end = i + 1;
-            for (int e = i + 1; e < chunks.size() && e <= i + window; e++) {
-                if (sectionKeys[e] != null && mySection != null
-                        && !sectionKeys[e].equals(mySection)) {
-                    break;
+                for (String piece : hardSplitByTokens(para, budget)) {
+                    out.add((prefix + piece).stripTrailing());
                 }
-                end = e;
+                current = new StringBuilder(prefix);
+                currentTokens = headerTokens;
+                continue;
             }
-
-            String parentText = buildParentTextWithoutOverlap(chunks, start, end);
-
-            chunks.get(i).metadata().put("parent_text", parentText);
-            chunks.get(i).metadata().put("parent_start", String.valueOf(start));
-            chunks.get(i).metadata().put("parent_end", String.valueOf(end - 1));
+            if (currentTokens + paraTokens > parentMaxTokens && current.length() > prefix.length()) {
+                out.add(current.toString().stripTrailing());
+                current = new StringBuilder(prefix);
+                currentTokens = headerTokens;
+            }
+            current.append(para).append("\n\n");
+            currentTokens += paraTokens;
+        }
+        if (current.length() > prefix.length()) {
+            out.add(current.toString().stripTrailing());
         }
     }
 
-    private String extractTopSectionKey(String text) {
-        Matcher m = HEADING_PATTERN.matcher(text);
-        if (m.find()) {
-            int level = m.group(1).length();
-            if (level <= 2) {
-                return m.group(2).trim();
+    /**
+     * 拆出块首连续标题行与正文，用于超长父块分段时重复携带标题。
+     *
+     * @return [标题行（\n 连接，可能为空）, 正文]
+     */
+    private String[] splitLeadingHeadings(String block) {
+        List<String> headings = new ArrayList<>();
+        int position = 0;
+        while (position < block.length()) {
+            int lineEnd = block.indexOf('\n', position);
+            String line = lineEnd < 0 ? block.substring(position) : block.substring(position, lineEnd);
+            String trimmed = line.strip();
+            if (trimmed.isEmpty()) {
+                if (headings.isEmpty()) {
+                    return new String[]{"", block.strip()};
+                }
+                position = lineEnd < 0 ? block.length() : lineEnd + 1;
+                continue;
             }
+            if (!trimmed.matches("^#{1,6}\\s+.*")) {
+                break;
+            }
+            headings.add(trimmed);
+            position = lineEnd < 0 ? block.length() : lineEnd + 1;
         }
-        return null;
+        if (headings.isEmpty()) {
+            return new String[]{"", block.strip()};
+        }
+        return new String[]{String.join("\n", headings), block.substring(position).strip()};
     }
 
-    private String buildParentTextWithoutOverlap(List<Chunk> chunks, int start, int end) {
+    // ======================== 父块文本还原 ========================
+
+    /**
+     * <h3>还原父块文本</h3>
+     *
+     * <p>入库时父块只存一份，由子切片正文顺序拼接得到：相邻子切片之间存在重叠，
+     * 拼接时剥离「上一块尾部 == 当前块开头」的重叠部分，避免父块内重复。</p>
+     *
+     * @param bodies 同一父块下按顺序排列的子切片正文（已剥离上下文前缀）
+     * @return 父块文本
+     */
+    public static String joinParentBodies(List<String> bodies) {
+        if (bodies == null || bodies.isEmpty()) {
+            return "";
+        }
         StringBuilder parentText = new StringBuilder();
-        String prevText = null;
-
-        for (int j = start; j < end; j++) {
-            String currText = chunks.get(j).body();
-
-            if (prevText != null) {
-                String overlap = findOverlapSuffix(prevText, currText);
-                if (!overlap.isEmpty()) {
-                    currText = currText.substring(overlap.length());
-                }
+        String prevBody = null;
+        for (String body : bodies) {
+            String current = body == null ? "" : body.strip();
+            if (current.isEmpty()) {
+                continue;
+            }
+            if (prevBody != null) {
+                current = stripLeadingOverlap(prevBody, current);
                 parentText.append("\n\n");
             }
-
-            parentText.append(currText);
-            prevText = chunks.get(j).body();
+            parentText.append(current);
+            prevBody = body == null ? null : body.strip();
         }
-
         return parentText.toString();
     }
 
-    private String findOverlapSuffix(String text1, String text2) {
+    /**
+     * 剥离 {@code currBody} 开头与 {@code prevBody} 尾部重合的部分。
+     */
+    public static String stripLeadingOverlap(String prevBody, String currBody) {
+        if (prevBody == null || prevBody.isEmpty() || currBody == null || currBody.isEmpty()) {
+            return currBody == null ? "" : currBody;
+        }
+        String overlap = findOverlapSuffix(prevBody, currBody);
+        if (overlap.isEmpty()) {
+            return currBody;
+        }
+        return currBody.substring(overlap.length()).stripLeading();
+    }
+
+    private static String findOverlapSuffix(String text1, String text2) {
         if (text1 == null || text2 == null || text1.isEmpty() || text2.isEmpty()) {
             return "";
         }
@@ -378,15 +530,55 @@ public class MarkdownDocumentChunker {
 
     record HeadingInfo(int level, String fullLine, int start, int end) {}
 
+    /**
+     * 扫描 Markdown 中真实存在的标题行。
+     *
+     * <p>逐行扫描并跟踪代码围栏状态，围栏内部的内容一律不参与标题识别。
+     * 这样 shell / vim / git 输出中以 {@code #} 开头的注释不会被当成 H1 标题，
+     * 避免整段代码被拆成大量只有一行注释的碎片。</p>
+     */
     private List<HeadingInfo> findHeadings(String markdown) {
         List<HeadingInfo> headings = new ArrayList<>();
-        Matcher matcher = HEADING_PATTERN.matcher(markdown);
-        while (matcher.find()) {
-            int level = matcher.group(1).length();
-            String fullLine = matcher.group(0);
-            int start = matcher.start();
-            int end = matcher.end();
-            headings.add(new HeadingInfo(level, fullLine, start, end));
+        String openFence = null;
+        int offset = 0;
+        while (offset < markdown.length()) {
+            int lineEnd = markdown.indexOf('\n', offset);
+            int lineStop = lineEnd < 0 ? markdown.length() : lineEnd;
+            int nextOffset = lineEnd < 0 ? markdown.length() : lineEnd + 1;
+
+            String line = markdown.substring(offset, lineStop);
+            if (line.endsWith("\r")) {
+                line = line.substring(0, line.length() - 1);
+            }
+
+            Matcher fenceMatcher = CODE_FENCE_PATTERN.matcher(line);
+            if (fenceMatcher.matches()) {
+                String marker = fenceMatcher.group(2);
+                if (openFence == null) {
+                    openFence = marker;
+                } else if (marker.charAt(0) == openFence.charAt(0)
+                        && marker.length() >= openFence.length()
+                        && fenceMatcher.group(3).isBlank()) {
+                    // 只有同字符、长度不短于起始围栏且无信息字符串的行才能闭合
+                    openFence = null;
+                }
+                offset = nextOffset;
+                continue;
+            }
+            if (openFence != null) {
+                offset = nextOffset;
+                continue;
+            }
+
+            Matcher headingMatcher = HEADING_PATTERN.matcher(line);
+            if (headingMatcher.matches()) {
+                headings.add(new HeadingInfo(
+                        headingMatcher.group(1).length(),
+                        headingMatcher.group(0),
+                        offset + headingMatcher.start(),
+                        offset + headingMatcher.end()));
+            }
+            offset = nextOffset;
         }
         return headings;
     }
@@ -409,6 +601,22 @@ public class MarkdownDocumentChunker {
             stack.add(section);
         }
         return roots;
+    }
+
+    /**
+     * 判断 Section 自身正文是否包含有意义的内容。
+     *
+     * <p>去掉 HTML 锚点/标签与首尾空白后仍有非空文本，才算有实质正文。
+     * 只有标题、空行或纯 HTML 锚点（如 {@code <a id="..."></a>}）的父节点
+     * 不应单独成块，否则会产出只有标题的碎片；这类父节点的标题应通过上下文前缀
+     * 传递给子节点，而不是自己占一个切片。</p>
+     */
+    private static boolean hasMeaningfulBody(String content) {
+        if (content == null || content.isBlank()) {
+            return false;
+        }
+        String stripped = content.replaceAll("</?[a-zA-Z][^>]*>", "").strip();
+        return !stripped.isEmpty();
     }
 
     // ======================== 迭代切片 ========================
@@ -465,7 +673,9 @@ public class MarkdownDocumentChunker {
 
             } else if (!section.children.isEmpty()) {
                 String sectionPrefix2 = buildContextPrefix(currentPrefix, section);
-                if (!section.title.isEmpty() || !section.content.isEmpty()) {
+                // 只有自身有实质正文时才单独切片；无正文的父节点标题已通过 sectionPrefix2
+                // 传递给子节点，不再为自身产出只有标题的空 chunk。
+                if (hasMeaningfulBody(section.content)) {
                     Section ownSection = new Section(
                             section.level, section.title, section.content);
                     List<Chunk> ownChunks = splitLargeSection(
@@ -499,7 +709,7 @@ public class MarkdownDocumentChunker {
     /**
      * 从带上下文前缀的 chunk 文本中剥离前缀，返回纯正文。
      */
-    private static String stripContextPrefix(String text) {
+    public static String stripContextPrefix(String text) {
         if (text == null) return "";
         if (text.startsWith(CONTEXT_PREFIX_MARKER)) {
             int newlineIdx = text.indexOf('\n');
@@ -546,12 +756,22 @@ public class MarkdownDocumentChunker {
                 currentTokens = headerTokens;
 
             } else if (blockTokens > effectiveMaxTokens && block.isSplittable) {
-                // 可拆分超大块（如超长段落）：按句子边界切分
-                if (currentChunk.length() > header.length()) {
-                    chunks.add(createChunk(currentChunk.toString().stripTrailing(),
-                            contextPrefix));
+                // 可拆分超大块：按句子边界切分。
+                // 标题后只有很短引导句（preamble）时，不再把它 flush 成独立小碎片，
+                // 而是并入超大块的第一个分片，避免「……所以：」这类引导句与后续列表分离。
+                String preamble = currentChunk.length() > header.length()
+                        ? currentChunk.substring(header.length()).strip() : "";
+                if (!preamble.isEmpty()
+                        && tokenEstimator.estimateTokenCountInText(preamble) < minTokens) {
+                    chunks.addAll(splitLongParagraph(header, block.text,
+                            contextPrefix, preamble));
+                } else {
+                    if (currentChunk.length() > header.length()) {
+                        chunks.add(createChunk(currentChunk.toString().stripTrailing(),
+                                contextPrefix));
+                    }
+                    chunks.addAll(splitLongParagraph(header, block.text, contextPrefix));
                 }
-                chunks.addAll(splitLongParagraph(header, block.text, contextPrefix));
                 currentChunk = new StringBuilder(header);
                 currentTokens = tokenEstimator.estimateTokenCountInText(header);
 
@@ -590,6 +810,46 @@ public class MarkdownDocumentChunker {
         return new Chunk(finalText, realTokens, contextPrefix, null, hardSplit);
     }
 
+    /**
+     * 把按空行分出的段落进一步按列表项拆分成独立块。
+     *
+     * <p>连续无空行的列表在原文中只是一个「段落」，若整体交给 splitLongParagraph
+     * 按句子切分，会把列表项从中间切断、丢失 {@code -} 符号。这里把每个列表项
+     * （含缩进延续行）拆成独立块，让 splitLargeSection 按项聚合：项边界保持完整，
+     * 只有单项自身超长时才退化为句子切分。</p>
+     */
+    private void addParagraphBlocks(String paragraph, List<ContentBlock> blocks) {
+        StringBuilder plain = new StringBuilder();
+        StringBuilder item = new StringBuilder();
+        for (String line : paragraph.split("\n", -1)) {
+            if (LIST_ITEM_PATTERN.matcher(line).matches()) {
+                flushTextBlock(plain, blocks);
+                flushTextBlock(item, blocks);
+                item.append(line).append("\n");
+            } else if (item.length() > 0
+                    && (line.startsWith("  ") || line.startsWith("\t"))) {
+                // 列表项的缩进延续行，归入当前项，保证项内容完整
+                item.append(line).append("\n");
+            } else if (line.isBlank()) {
+                // 空行结束当前列表项；松散列表的每一项仍是独立块
+                flushTextBlock(item, blocks);
+            } else {
+                flushTextBlock(item, blocks);
+                plain.append(line).append("\n");
+            }
+        }
+        flushTextBlock(item, blocks);
+        flushTextBlock(plain, blocks);
+    }
+
+    private void flushTextBlock(StringBuilder buf, List<ContentBlock> blocks) {
+        String text = buf.toString().strip();
+        if (!text.isEmpty()) {
+            blocks.add(new ContentBlock(text + "\n", true));
+        }
+        buf.setLength(0);
+    }
+
     private List<ContentBlock> splitIntoBlocks(String content) {
         List<ContentBlock> blocks = new ArrayList<>();
         List<BlockSpan> spans = new ArrayList<>();
@@ -623,7 +883,7 @@ public class MarkdownDocumentChunker {
                     for (String para : paragraphs) {
                         String p = para.strip();
                         if (!p.isEmpty()) {
-                            blocks.add(new ContentBlock(p + "\n", true));
+                            addParagraphBlocks(p, blocks);
                         }
                     }
                 }
@@ -639,7 +899,7 @@ public class MarkdownDocumentChunker {
                 for (String para : paragraphs) {
                     String p = para.strip();
                     if (!p.isEmpty()) {
-                        blocks.add(new ContentBlock(p + "\n", true));
+                        addParagraphBlocks(p, blocks);
                     }
                 }
             }
@@ -651,7 +911,7 @@ public class MarkdownDocumentChunker {
             for (String para : paragraphs) {
                 String p = para.strip();
                 if (!p.isEmpty()) {
-                    blocks.add(new ContentBlock(p + "\n", true));
+                    addParagraphBlocks(p, blocks);
                 }
             }
         }
@@ -662,6 +922,15 @@ public class MarkdownDocumentChunker {
 
     private List<Chunk> splitLongParagraph(String header, String paragraph,
                                            String contextPrefix) {
+        return splitLongParagraph(header, paragraph, contextPrefix, "");
+    }
+
+    /**
+     * @param firstChunkPrefix 只拼入第一个分片的附加前缀（如标题后的短引导句），
+     *                         后续分片仍只带 header，避免引导句在每片重复
+     */
+    private List<Chunk> splitLongParagraph(String header, String paragraph,
+                                           String contextPrefix, String firstChunkPrefix) {
         List<Chunk> chunks = new ArrayList<>();
 
         BreakIterator iterator = BreakIterator.getSentenceInstance(Locale.ROOT);
@@ -681,14 +950,24 @@ public class MarkdownDocumentChunker {
         }
         if (sentences.isEmpty()) return chunks;
 
-        return splitLongParagraphByToken(header, sentences, contextPrefix);
+        return splitLongParagraphByToken(header, sentences, contextPrefix, firstChunkPrefix);
     }
 
     private List<Chunk> splitLongParagraphByToken(
             String header, List<String> sentences, String contextPrefix) {
+        return splitLongParagraphByToken(header, sentences, contextPrefix, "");
+    }
+
+    private List<Chunk> splitLongParagraphByToken(
+            String header, List<String> sentences, String contextPrefix,
+            String firstChunkPrefix) {
         List<Chunk> chunks = new ArrayList<>();
-        StringBuilder current = new StringBuilder(header);
-        int currentTokens = tokenEstimator.estimateTokenCountInText(header);
+        // 首片前缀可附加引导句；currentBase 跟踪当前片的前缀，用于判断「是否已有正文」
+        String firstHeader = firstChunkPrefix.isEmpty() ? header
+                : header + firstChunkPrefix + "\n\n";
+        StringBuilder current = new StringBuilder(firstHeader);
+        String currentBase = firstHeader;
+        int currentTokens = tokenEstimator.estimateTokenCountInText(firstHeader);
 
         for (String sentence : sentences) {
             if (sentence.isBlank()) continue;
@@ -697,9 +976,10 @@ public class MarkdownDocumentChunker {
             // 单句本身超过上限（无标点的目录、超长代码行等）：必须硬切，
             // 否则会原样输出一个远超上限的切片（曾出现 5521 token / 上限 435 的情况）
             if (sTokens > effectiveMaxTokens) {
-                if (current.length() > header.length()) {
+                if (current.length() > currentBase.length()) {
                     chunks.add(createChunk(current.toString().stripTrailing(), contextPrefix));
                     current = new StringBuilder(header);
+                    currentBase = header;
                     currentTokens = tokenEstimator.estimateTokenCountInText(header);
                 }
                 List<String> pieces = hardSplitByTokens(sentence, effectiveMaxTokens);
@@ -713,17 +993,18 @@ public class MarkdownDocumentChunker {
             }
 
             if (currentTokens + sTokens > effectiveMaxTokens
-                    && current.length() > header.length()) {
+                    && current.length() > currentBase.length()) {
                 chunks.add(createChunk(current.toString().stripTrailing(),
                         contextPrefix));
                 current = new StringBuilder(header);
+                currentBase = header;
                 currentTokens = tokenEstimator.estimateTokenCountInText(header);
             }
             current.append(sentence);
             currentTokens += sTokens;
         }
 
-        if (current.length() > header.length()) {
+        if (current.length() > currentBase.length()) {
             chunks.add(createChunk(current.toString().stripTrailing(),
                     contextPrefix));
         }
@@ -879,13 +1160,27 @@ public class MarkdownDocumentChunker {
             String prevBody = prev.body();
             String overlapText = extractTailByText(prevBody, actualTarget);
 
+            // 当前片正文已以某标题行开头，而重叠文本又包含同一标题行时，
+            // 截掉重叠中该标题行起的内容，避免同一片内标题重复出现
+            String currBody = curr.body();
+            String firstLine = currBody.stripLeading().split("\n", 2)[0].strip();
+            if (!overlapText.isEmpty() && firstLine.matches("^#{1,6}\\s+.*$")) {
+                int idx = overlapText.indexOf(firstLine);
+                if (idx >= 0 && (idx == 0 || overlapText.charAt(idx - 1) == '\n')) {
+                    overlapText = overlapText.substring(0, idx).strip();
+                }
+            }
+
             if (overlapText.isEmpty() && actualTarget >= MIN_MEANINGFUL_OVERLAP) {
                 log.warn("[overlap] chunk#{} 期望重叠={} tokens，但提取结果为空。" +
                         "prevBody 尾部可能全为空白或段落分隔符", i, actualTarget);
             }
 
             if (!overlapText.isEmpty()) {
-                String newText = overlapText + "\n\n" + curr.text;
+                // 重叠必须拼进正文内部：放在上下文前缀之前会让 body() 无法剥离前缀，
+                // 进而导致父块/去重逻辑把 "**上下文**:" 残留当成正文（历史多前缀问题的根因）
+                String newBody = overlapText + "\n\n" + currBody;
+                String newText = wrapWithContext(newBody, curr.contextPrefix);
                 int newTokens = tokenEstimator.estimateTokenCountInText(newText);
                 log.debug("[overlap] chunk#{} 期望={}, 实际增加={} tokens",
                         i, actualTarget, newTokens - curr.tokenCount);
@@ -916,12 +1211,11 @@ public class MarkdownDocumentChunker {
 
             int paraTokens = tokenEstimator.estimateTokenCountInText(para);
 
-            // 单段本身超预算：硬截取尾部
+            // 单段本身超预算：优先按句子边界回退，避免重叠起点落在句子中间
             if (paraTokens > targetTokens) {
                 int remain = targetTokens - tokens;
                 if (remain <= 0) break;
-                String truncated = TextTokenUtils.truncateTailByTokens(
-                        para, remain, tokenEstimator);
+                String truncated = extractTailBySentences(para, remain);
                 if (truncated.isEmpty()) {
                     // 截断后为空（全空白/分隔符），退化为按字符长度粗截
                     int fallbackLen = Math.min(para.length(), remain * 2);
@@ -949,6 +1243,56 @@ public class MarkdownDocumentChunker {
                 tail.insert(0, para + "\n\n");
             }
             tokens += paraTokens;
+        }
+        return tail.toString().strip();
+    }
+
+    /**
+     * <h3>按句子边界从段尾提取重叠内容</h3>
+     *
+     * <p>重叠前缀必须整句开头：按 token 硬截断会让下一块以半句起始
+     * （如"但是自卑就是这样，不行。"），语义重心偏移，且与完整正文块重复召回。
+     * 这里从段尾逐句向前累加，预算不足即停止；只有单句本身超预算时才退化为 token 截断。</p>
+     *
+     * @param paragraph    超长段落
+     * @param targetTokens 剩余可用的重叠 token 预算
+     * @return 以完整句开头的重叠文本
+     */
+    private String extractTailBySentences(String paragraph, int targetTokens) {
+        BreakIterator iterator = BreakIterator.getSentenceInstance(Locale.ROOT);
+        iterator.setText(paragraph);
+        List<String> sentences = new ArrayList<>();
+        int start = iterator.first();
+        int end = iterator.next();
+        while (end != BreakIterator.DONE) {
+            String sentence = paragraph.substring(start, end).strip();
+            if (!sentence.isEmpty()) {
+                sentences.add(sentence);
+            }
+            start = end;
+            end = iterator.next();
+        }
+        if (sentences.isEmpty()) {
+            return TextTokenUtils.truncateTailByTokens(paragraph, targetTokens, tokenEstimator);
+        }
+
+        StringBuilder tail = new StringBuilder();
+        int tokens = 0;
+        for (int i = sentences.size() - 1; i >= 0; i--) {
+            String sentence = sentences.get(i);
+            int sentenceTokens = tokenEstimator.estimateTokenCountInText(sentence);
+            // 单句超预算：无句边界可用，只能按 token 截断（极少见）
+            if (sentenceTokens > targetTokens) {
+                if (tail.length() == 0) {
+                    return TextTokenUtils.truncateTailByTokens(sentence, targetTokens, tokenEstimator);
+                }
+                break;
+            }
+            if (tokens + sentenceTokens > targetTokens) {
+                break;
+            }
+            tail.insert(0, sentence);
+            tokens += sentenceTokens;
         }
         return tail.toString().strip();
     }

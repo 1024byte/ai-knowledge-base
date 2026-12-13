@@ -37,6 +37,7 @@ public class DocumentRouter {
     /** 全局参数缺失时的兜底切片长度 */
     private static final int FALLBACK_MAX_TOKENS = 800;
     private static final int FALLBACK_OVERLAP_TOKENS = 160;
+    private static final int FALLBACK_PARENT_MAX_TOKENS = 2000;
 
     /** Token 估算器，用于估算每个 Chunk 的 token 数 */
     private final TokenCountEstimator tokenEstimator;
@@ -85,16 +86,19 @@ public class DocumentRouter {
                                                              Integer overlapLength,
                                                              String fileName) {
         ChunkSizePlan plan = resolvePlan(chunkLength, overlapLength);
+        int parentMaxTokens = paramValueProvider.getInt(
+                "chunk.parentMaxTokens", FALLBACK_PARENT_MAX_TOKENS);
 
-        String cacheKey = buildCacheKey(plan.minTokens(), plan.maxTokens(), plan.overlapTokens());
+        String cacheKey = buildCacheKey(plan.minTokens(), plan.maxTokens(),
+                plan.overlapTokens(), parentMaxTokens);
         MarkdownDocumentChunker chunker = chunkerCache.computeIfAbsent(cacheKey, key ->
                 new MarkdownDocumentChunker(plan.minTokens(), plan.maxTokens(), plan.overlapTokens(),
-                        tokenEstimator));
+                        parentMaxTokens, tokenEstimator));
 
         List<MarkdownDocumentChunker.Chunk> chunks = chunker.chunk(content);
-        log.info("文档 [{}] 切分完成: {} 个 chunk（min={}, max={}, overlap={}, 实际正文目标={}）",
+        log.info("文档 [{}] 切分完成: {} 个 chunk（min={}, max={}, overlap={}, 父块上限={}, 实际正文目标={}）",
                 fileName, chunks.size(), plan.minTokens(), plan.maxTokens(),
-                plan.overlapTokens(), plan.effectiveMaxTokens());
+                plan.overlapTokens(), parentMaxTokens, plan.effectiveMaxTokens());
         return chunks;
     }
 
@@ -113,8 +117,8 @@ public class DocumentRouter {
         return ChunkSizePlan.of(maxTokens, overlapTokens);
     }
 
-    private String buildCacheKey(int minTokens, int maxTokens, int overlapTokens) {
-        return minTokens + "_" + maxTokens + "_" + overlapTokens;
+    private String buildCacheKey(int minTokens, int maxTokens, int overlapTokens, int parentMaxTokens) {
+        return minTokens + "_" + maxTokens + "_" + overlapTokens + "_" + parentMaxTokens;
     }
 
     // ======================== Excel/CSV 按行切分 ========================

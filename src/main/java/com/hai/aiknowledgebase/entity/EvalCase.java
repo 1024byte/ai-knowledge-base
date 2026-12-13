@@ -30,6 +30,10 @@ public class EvalCase {
     @TableField(value = "relevant_document_ids", typeHandler = JsonbHandlers.LongList.class)
     private List<Long> relevantDocumentIds;
 
+    /** 证据切片；为空时按文档级命中 */
+    @TableField(value = "relevant_chunk_ids", typeHandler = JsonbHandlers.LongList.class)
+    private List<Long> relevantChunkIds;
+
     @TableField(value = "tags", typeHandler = JsonbHandlers.StringList.class)
     private List<String> tags;
 

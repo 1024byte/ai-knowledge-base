@@ -401,9 +401,7 @@ public class KnowledgeDocumentController {
      *         "contextPrefix": "第一章",
      *         "metadata": {
      *           "content_type": "text",
-     *           "parent_text": "...",
-     *           "parent_start": "0",
-     *           "parent_end": "2"
+     *           "parent_index": "0"
      *         }
      *       },
      *       {
@@ -413,9 +411,7 @@ public class KnowledgeDocumentController {
      *         "contextPrefix": "第一章 > 1.1 概述",
      *         "metadata": {
      *           "content_type": "text",
-     *           "parent_text": "...",
-     *           "parent_start": "0",
-     *           "parent_end": "2"
+     *           "parent_index": "0"
      *         }
      *       }
      *     ]
@@ -468,9 +464,7 @@ public class KnowledgeDocumentController {
      *       "contextPrefix": "第一章",
      *       "metadata": {
      *         "content_type": "text",
-     *         "parent_text": "...",
-     *         "parent_start": "0",
-     *         "parent_end": "2"
+     *         "parent_index": "0"
      *       }
      *     },
      *     {

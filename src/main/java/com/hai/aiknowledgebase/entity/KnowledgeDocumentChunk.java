@@ -49,14 +49,14 @@ public class KnowledgeDocumentChunk {
     /** 内容类型：text / code / table */
     private String contentType;
 
-    /** 父级段落全文 */
-    private String parentText;
-
-    /** 父级段落起始 chunk 索引 */
-    private Integer parentStart;
-
-    /** 父级段落结束 chunk 索引 */
-    private Integer parentEnd;
+    /**
+     * 所属父块 ID（knowledge_document_parent_chunk.id），null 表示未归属父块。
+     *
+     * <p>使用 ALWAYS 更新策略：文本被改写/合并时需要用 null 显式解除父块归属，
+     * 默认的 NOT_NULL 策略会跳过 null 字段导致旧关联残留。</p>
+     */
+    @TableField(updateStrategy = FieldStrategy.ALWAYS)
+    private Long parentChunkId;
 
     /** 是否启用：true=可被检索召回，false=禁用（检索时过滤） */
     private Boolean enabled;

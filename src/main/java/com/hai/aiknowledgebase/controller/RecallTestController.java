@@ -100,6 +100,12 @@ public class RecallTestController {
         if (request.getThreshold() < 0 || request.getThreshold() > 1) {
             throw new BusinessException(400, "threshold 必须在 0~1 之间");
         }
+        if (request.getBm25Threshold() == null) {
+            request.setBm25Threshold(0.0);
+        }
+        if (request.getBm25Threshold() < 0 || request.getBm25Threshold() > 1) {
+            throw new BusinessException(400, "bm25Threshold 必须在 0~1 之间");
+        }
 
         if ("hybrid".equals(request.getStrategy())) {
             if (request.getRrfK() == null) {

@@ -6,12 +6,14 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hai.aiknowledgebase.common.Role;
 import com.hai.aiknowledgebase.config.ThresholdsConfig;
+import com.hai.aiknowledgebase.dto.eval.EvalMetricsSummary;
 import com.hai.aiknowledgebase.dto.eval.EvalRunCaseDetailVO;
 import com.hai.aiknowledgebase.dto.eval.EvalRunCaseVO;
 import com.hai.aiknowledgebase.dto.eval.EvalRunConfig;
 import com.hai.aiknowledgebase.dto.eval.EvalRunCreateRequest;
 import com.hai.aiknowledgebase.dto.eval.EvalRunDetailVO;
 import com.hai.aiknowledgebase.dto.eval.EvalRunVO;
+import com.hai.aiknowledgebase.entity.EvalBaseline;
 import com.hai.aiknowledgebase.entity.EvalCase;
 import com.hai.aiknowledgebase.entity.EvalDataset;
 import com.hai.aiknowledgebase.entity.EvalRun;
@@ -19,6 +21,7 @@ import com.hai.aiknowledgebase.entity.EvalRunCase;
 import com.hai.aiknowledgebase.entity.KnowledgeBase;
 import com.hai.aiknowledgebase.entity.User;
 import com.hai.aiknowledgebase.exception.BusinessException;
+import com.hai.aiknowledgebase.mapper.EvalBaselineMapper;
 import com.hai.aiknowledgebase.mapper.EvalCaseMapper;
 import com.hai.aiknowledgebase.mapper.EvalDatasetMapper;
 import com.hai.aiknowledgebase.mapper.EvalRunCaseMapper;
@@ -34,6 +37,7 @@ import org.springframework.core.task.TaskRejectedException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.DigestUtils;
 
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
@@ -61,6 +65,7 @@ public class EvalRunService {
 
     private final EvalRunMapper runMapper;
     private final EvalRunCaseMapper runCaseMapper;
+    private final EvalBaselineMapper baselineMapper;
     private final EvalDatasetMapper datasetMapper;
     private final EvalCaseMapper caseMapper;
     private final KnowledgeBaseMapper kbMapper;
@@ -107,6 +112,7 @@ public class EvalRunService {
                 .failedCount(0)
                 .configSnapshot(config)
                 .paramSnapshot(buildParamSnapshot())
+                .configHash(configHash(config))
                 .createdBy(SecurityUtils.getCurrentUserId())
                 .createdByName(SecurityUtils.getCurrentUsername())
                 .createdAt(LocalDateTime.now())
@@ -142,6 +148,16 @@ public class EvalRunService {
         return snapshot;
     }
 
+    /** 配置快照指纹，用于趋势图按同一套配置过滤。 */
+    private String configHash(EvalRunConfig config) {
+        try {
+            return DigestUtils.md5DigestAsHex(objectMapper.writeValueAsBytes(config));
+        } catch (Exception e) {
+            log.warn("评测配置指纹计算失败", e);
+            return null;
+        }
+    }
+
     public Map<String, Object> list(Long datasetId, Long kbId, String state,
                                     LocalDateTime startAt, LocalDateTime endAt,
                                     Integer page, Integer size) {
@@ -159,7 +175,9 @@ public class EvalRunService {
         LambdaQueryWrapper<EvalRun> wrapper = new LambdaQueryWrapper<EvalRun>()
                 .select(EvalRun::getId, EvalRun::getDatasetId, EvalRun::getKbId, EvalRun::getName,
                         EvalRun::getState, EvalRun::getProgress, EvalRun::getTotalCases,
-                        EvalRun::getHitRateAt5, EvalRun::getAvgMs, EvalRun::getTotalMs,
+                        EvalRun::getHitRateAt5, EvalRun::getMetricsSummary,
+                        EvalRun::getAvgMs, EvalRun::getTotalMs,
+                        EvalRun::getIsRelease, EvalRun::getVersionLabel,
                         EvalRun::getCreatedByName, EvalRun::getStartedAt, EvalRun::getFinishedAt,
                         EvalRun::getCreatedAt)
                 .eq(datasetId != null, EvalRun::getDatasetId, datasetId)
@@ -183,6 +201,7 @@ public class EvalRunService {
         List<EvalRunVO> records = runs.stream()
                 .map(run -> toVO(run, datasetNames.get(run.getDatasetId()), kbNames.get(run.getKbId())))
                 .collect(Collectors.toList());
+        enrichBaselineInfo(records);
         return pageResult(entityPage.getTotal(), records);
     }
 
@@ -214,6 +233,11 @@ public class EvalRunService {
         }
         if ("PENDING".equals(run.getState()) || "RUNNING".equals(run.getState())) {
             throw new BusinessException(400, "运行未结束，请先取消");
+        }
+        Long baselineCount = baselineMapper.selectCount(new LambdaQueryWrapper<EvalBaseline>()
+                .eq(EvalBaseline::getRunId, id));
+        if (baselineCount != null && baselineCount > 0) {
+            throw new BusinessException(400, "该运行已被基线引用，请先删除对应基线");
         }
         runCaseMapper.delete(new LambdaQueryWrapper<EvalRunCase>().eq(EvalRunCase::getRunId, id));
         runMapper.deleteById(id);
@@ -310,6 +334,10 @@ public class EvalRunService {
         if (threshold < 0 || threshold > 1) {
             throw new BusinessException(400, "threshold 必须在 0~1 之间");
         }
+        double bm25Threshold = request.getBm25Threshold() == null ? 0.0 : request.getBm25Threshold();
+        if (bm25Threshold < 0 || bm25Threshold > 1) {
+            throw new BusinessException(400, "bm25Threshold 必须在 0~1 之间");
+        }
         int rrfK = request.getRrfK() == null ? 60 : request.getRrfK();
         checkRange("rrfK", rrfK, 1, 1000);
         boolean enableRerank = Boolean.TRUE.equals(request.getEnableRerank());
@@ -326,6 +354,7 @@ public class EvalRunService {
                 .strategy(strategy)
                 .topK(topK)
                 .threshold(threshold)
+                .bm25Threshold(bm25Threshold)
                 .rrfK(rrfK)
                 .enableRerank(enableRerank)
                 .rerankStage(rerankStage)
@@ -383,9 +412,18 @@ public class EvalRunService {
         return new LambdaQueryWrapper<EvalRunCase>()
                 .select(EvalRunCase::getId, EvalRunCase::getRunId, EvalRunCase::getCaseId,
                         EvalRunCase::getQuery, EvalRunCase::getTags, EvalRunCase::getRelevantDocumentIds,
+                        EvalRunCase::getRelevantChunkIds, EvalRunCase::getHitLevel,
                         EvalRunCase::getSortOrder, EvalRunCase::getFirstHitRank, EvalRunCase::getHitAtK,
                         EvalRunCase::getRecallAt5, EvalRunCase::getNdcgAt10, EvalRunCase::getMrr,
-                        EvalRunCase::getTotalMs, EvalRunCase::getRewritePath, EvalRunCase::getRewrittenQuery,
+                        EvalRunCase::getChunkFirstHitRank, EvalRunCase::getChunkHitAtK,
+                        EvalRunCase::getChunkRecallAt5, EvalRunCase::getChunkNdcgAt10,
+                        EvalRunCase::getChunkMrr,
+                        EvalRunCase::getContentFirstHitRank, EvalRunCase::getContentHitAtK,
+                        EvalRunCase::getContentRecallAt5, EvalRunCase::getContentNdcgAt10,
+                        EvalRunCase::getContentMrr,
+                        EvalRunCase::getTotalMs, EvalRunCase::getRewriteMs, EvalRunCase::getVectorMs,
+                        EvalRunCase::getBm25Ms, EvalRunCase::getRerankMs,
+                        EvalRunCase::getRewritePath, EvalRunCase::getRewrittenQuery,
                         EvalRunCase::getErrorMessage, EvalRunCase::getCreatedAt)
                 .eq(EvalRunCase::getRunId, runId)
                 .orderByAsc(EvalRunCase::getSortOrder)
@@ -416,6 +454,7 @@ public class EvalRunService {
     }
 
     private EvalRunVO toVO(EvalRun run, String datasetName, String kbName) {
+        HitAt5 hit = resolveHitAt5(run.getMetricsSummary());
         return EvalRunVO.builder()
                 .id(run.getId())
                 .datasetId(run.getDatasetId())
@@ -426,14 +465,100 @@ public class EvalRunService {
                 .state(run.getState())
                 .progress(run.getProgress())
                 .totalCases(run.getTotalCases())
-                .hitRateAt5(run.getHitRateAt5())
+                .hitRateAt5(hit.value())
+                .hitRateLevel(hit.level())
                 .avgMs(run.getAvgMs())
                 .totalMs(run.getTotalMs())
+                .isRelease(Boolean.TRUE.equals(run.getIsRelease()))
+                .versionLabel(run.getVersionLabel())
                 .createdBy(run.getCreatedByName())
                 .startedAt(run.getStartedAt())
                 .finishedAt(run.getFinishedAt())
                 .createdAt(run.getCreatedAt())
                 .build();
+    }
+
+    /**
+     * 列表页 Hit@5 的主口径：<b>内容级（文本命中）优先</b>，其次切片级，最后回退文档级。
+     *
+     * <p>与详情页、基线对比页保持一致：文档级只要命中文档就算命中，对「证据段落有没有被排上来」
+     * 不敏感，因此容易给出虚高的 100%。历史运行没有内容级数据时自动回退，不会显示为 0。</p>
+     */
+    private HitAt5 resolveHitAt5(EvalMetricsSummary summary) {
+        if (summary == null) {
+            return new HitAt5(null, null);
+        }
+        Double content = atK(summary.getContentHitRate(), "5");
+        if (content != null) {
+            return new HitAt5(content, "CONTENT");
+        }
+        Double chunk = atK(summary.getChunkHitRate(), "5");
+        if (chunk != null) {
+            return new HitAt5(chunk, "CHUNK");
+        }
+        return new HitAt5(atK(summary.getHitRate(), "5"), "DOCUMENT");
+    }
+
+    private Double atK(Map<String, Double> metrics, String k) {
+        return metrics == null ? null : metrics.get(k);
+    }
+
+    private record HitAt5(Double value, String level) {
+    }
+
+    /**
+     * 批量补齐列表页基线信息，避免逐行查询。
+     *
+     * <p>同时标记“该运行是否为基线”与“较默认基线的 Hit@5 差值”。</p>
+     */
+    private void enrichBaselineInfo(List<EvalRunVO> records) {
+        if (records.isEmpty()) {
+            return;
+        }
+        Set<Long> runIds = records.stream().map(EvalRunVO::getId).collect(Collectors.toSet());
+        Set<Long> datasetIds = records.stream().map(EvalRunVO::getDatasetId)
+                .filter(Objects::nonNull).collect(Collectors.toSet());
+
+        List<EvalBaseline> ownBaselines = baselineMapper.selectList(new LambdaQueryWrapper<EvalBaseline>()
+                .in(EvalBaseline::getRunId, runIds)
+                .eq(EvalBaseline::getStatus, "ACTIVE"));
+        Map<Long, EvalBaseline> baselineByRun = ownBaselines.stream()
+                .collect(Collectors.toMap(EvalBaseline::getRunId, b -> b, (a, b) -> a));
+
+        List<EvalBaseline> defaults = datasetIds.isEmpty() ? List.of()
+                : baselineMapper.selectList(new LambdaQueryWrapper<EvalBaseline>()
+                .in(EvalBaseline::getDatasetId, datasetIds)
+                .eq(EvalBaseline::getStatus, "ACTIVE")
+                .eq(EvalBaseline::getIsDefault, true));
+        Map<Long, EvalBaseline> defaultByDataset = defaults.stream()
+                .collect(Collectors.toMap(EvalBaseline::getDatasetId, b -> b, (a, b) -> a));
+
+        Set<Long> defaultRunIds = defaults.stream().map(EvalBaseline::getRunId).collect(Collectors.toSet());
+        Map<Long, EvalRun> defaultRuns = defaultRunIds.isEmpty() ? Map.of()
+                : runMapper.selectBatchIds(defaultRunIds).stream()
+                .collect(Collectors.toMap(EvalRun::getId, r -> r, (a, b) -> a));
+
+        for (EvalRunVO vo : records) {
+            EvalBaseline own = baselineByRun.get(vo.getId());
+            if (own != null) {
+                vo.setBaselineId(own.getId());
+                vo.setBaselineName(own.getName());
+            }
+            EvalBaseline defaultBaseline = defaultByDataset.get(vo.getDatasetId());
+            if (defaultBaseline == null) {
+                continue;
+            }
+            vo.setIsDefaultBaseline(Objects.equals(defaultBaseline.getRunId(), vo.getId()));
+            EvalRun defaultRun = defaultRuns.get(defaultBaseline.getRunId());
+            if (defaultRun == null || vo.getHitRateAt5() == null) {
+                continue;
+            }
+            // 基线差值只在同一口径下计算：内容级与文档级相减没有意义
+            HitAt5 baseHit = resolveHitAt5(defaultRun.getMetricsSummary());
+            if (baseHit.value() != null && Objects.equals(vo.getHitRateLevel(), baseHit.level())) {
+                vo.setDeltaHitRateAt5(vo.getHitRateAt5() - baseHit.value());
+            }
+        }
     }
 
     private EvalRunDetailVO toDetail(EvalRun run, String datasetName, String kbName) {
@@ -452,6 +577,9 @@ public class EvalRunService {
                 .configSnapshot(run.getConfigSnapshot())
                 .paramSnapshot(run.getParamSnapshot())
                 .metricsSummary(run.getMetricsSummary())
+                .isRelease(Boolean.TRUE.equals(run.getIsRelease()))
+                .versionLabel(run.getVersionLabel())
+                .configHash(run.getConfigHash())
                 .startedAt(run.getStartedAt())
                 .finishedAt(run.getFinishedAt())
                 .createdAt(run.getCreatedAt())
@@ -466,13 +594,32 @@ public class EvalRunService {
                 .query(c.getQuery())
                 .tags(c.getTags())
                 .relevantDocumentIds(c.getRelevantDocumentIds())
+                .relevantChunkIds(c.getRelevantChunkIds())
+                .hitLevel(c.getHitLevel())
                 .hit(c.getFirstHitRank() != null)
                 .firstHitRank(c.getFirstHitRank())
                 .hitAtK(c.getHitAtK())
                 .recallAt5(c.getRecallAt5())
                 .ndcgAt10(c.getNdcgAt10())
                 .mrr(c.getMrr())
+                .chunkHit(c.getChunkFirstHitRank() != null)
+                .chunkFirstHitRank(c.getChunkFirstHitRank())
+                .chunkHitAtK(c.getChunkHitAtK())
+                .chunkRecallAt5(c.getChunkRecallAt5())
+                .chunkNdcgAt10(c.getChunkNdcgAt10())
+                .chunkMrr(c.getChunkMrr())
+                // 内容级为后加口径：旧运行 contentHitAtK 为空，返回 null 让前端显示「无数据」而不是判为未命中
+                .contentHit(c.getContentHitAtK() == null ? null : c.getContentFirstHitRank() != null)
+                .contentFirstHitRank(c.getContentFirstHitRank())
+                .contentHitAtK(c.getContentHitAtK())
+                .contentRecallAt5(c.getContentRecallAt5())
+                .contentNdcgAt10(c.getContentNdcgAt10())
+                .contentMrr(c.getContentMrr())
                 .totalMs(c.getTotalMs())
+                .rewriteMs(c.getRewriteMs())
+                .vectorMs(c.getVectorMs())
+                .bm25Ms(c.getBm25Ms())
+                .rerankMs(c.getRerankMs())
                 .rewritePath(c.getRewritePath())
                 .rewrittenQuery(c.getRewrittenQuery())
                 .errorMessage(c.getErrorMessage())
@@ -486,13 +633,31 @@ public class EvalRunService {
                 .query(c.getQuery())
                 .tags(c.getTags())
                 .relevantDocumentIds(c.getRelevantDocumentIds())
+                .relevantChunkIds(c.getRelevantChunkIds())
+                .hitLevel(c.getHitLevel())
                 .hit(c.getFirstHitRank() != null)
                 .firstHitRank(c.getFirstHitRank())
                 .hitAtK(c.getHitAtK())
                 .recallAt5(c.getRecallAt5())
                 .ndcgAt10(c.getNdcgAt10())
                 .mrr(c.getMrr())
+                .chunkHit(c.getChunkFirstHitRank() != null)
+                .chunkFirstHitRank(c.getChunkFirstHitRank())
+                .chunkHitAtK(c.getChunkHitAtK())
+                .chunkRecallAt5(c.getChunkRecallAt5())
+                .chunkNdcgAt10(c.getChunkNdcgAt10())
+                .chunkMrr(c.getChunkMrr())
+                .contentHit(c.getContentHitAtK() == null ? null : c.getContentFirstHitRank() != null)
+                .contentFirstHitRank(c.getContentFirstHitRank())
+                .contentHitAtK(c.getContentHitAtK())
+                .contentRecallAt5(c.getContentRecallAt5())
+                .contentNdcgAt10(c.getContentNdcgAt10())
+                .contentMrr(c.getContentMrr())
                 .totalMs(c.getTotalMs())
+                .rewriteMs(c.getRewriteMs())
+                .vectorMs(c.getVectorMs())
+                .bm25Ms(c.getBm25Ms())
+                .rerankMs(c.getRerankMs())
                 .rewritePath(c.getRewritePath())
                 .rewrittenQuery(c.getRewrittenQuery())
                 .errorMessage(c.getErrorMessage())

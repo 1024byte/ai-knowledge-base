@@ -5,7 +5,6 @@
     { "from": "讲稿", "to": "讲义", "enabled": true, "confidence": 0.95 }
   ],
   "expand": [
-    { "from": "专升本", "append": " 3500词", "enabled": true, "confidence": 0.95 },
     { "from": "API", "append": " 接口", "enabled": true, "confidence": 0.90 }
   ]
 }

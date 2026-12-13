@@ -41,9 +41,13 @@ public class RecallTestRequest {
     @Builder.Default
     private Integer topK = 5;
 
-    /** 相似度阈值，范围 0~1 */
+    /** 向量余弦相似度阈值，范围 0~1；仅 vector / hybrid 的向量路生效 */
     @Builder.Default
     private Double threshold = 0.3;
+
+    /** BM25 相对分数阈值（原始分 / 本次最高分），范围 0~1；0 表示不过滤 */
+    @Builder.Default
+    private Double bm25Threshold = 0.0;
 
     /** RRF 平滑系数 K，仅 hybrid 生效，范围 1~1000 */
     @Builder.Default

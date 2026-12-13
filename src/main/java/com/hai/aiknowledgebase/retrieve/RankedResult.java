@@ -24,20 +24,29 @@ public class RankedResult {
     private final Double vectorScore;
     /** 原始 BM25 分数，无关键词路径命中时为 null */
     private final Double bm25Score;
+    /** Cross-Encoder 原始精排 logits，未精排时为 null（用于阈值过滤，与融合后的 score 解耦） */
+    private final Double rerankScore;
 
     public RankedResult(TextSegment segment, double score) {
-        this(segment, score, null, null);
+        this(segment, score, null, null, null);
     }
 
     public RankedResult(TextSegment segment, double score, Double vectorScore, Double bm25Score) {
+        this(segment, score, vectorScore, bm25Score, null);
+    }
+
+    public RankedResult(TextSegment segment, double score, Double vectorScore, Double bm25Score,
+                        Double rerankScore) {
         this.segment = segment;
         this.score = score;
         this.vectorScore = vectorScore;
         this.bm25Score = bm25Score;
+        this.rerankScore = rerankScore;
     }
 
     public TextSegment getSegment() { return segment; }
     public double getScore() { return score; }
     public Double getVectorScore() { return vectorScore; }
     public Double getBm25Score() { return bm25Score; }
+    public Double getRerankScore() { return rerankScore; }
 }

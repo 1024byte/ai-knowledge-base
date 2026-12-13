@@ -41,9 +41,16 @@ public class EvalRunCase {
     @TableField(value = "relevant_document_ids", typeHandler = JsonbHandlers.LongList.class)
     private List<Long> relevantDocumentIds;
 
+    /** 证据切片快照；为空表示该 Case 按文档级口径评测 */
+    @TableField(value = "relevant_chunk_ids", typeHandler = JsonbHandlers.LongList.class)
+    private List<Long> relevantChunkIds;
+
+    /** DOCUMENT / CHUNK */
+    private String hitLevel;
+
     private Integer sortOrder;
 
-    /** 首个命中排名（1 起，按 chunk 位置），NULL = 未命中 */
+    /** 文档级首个命中排名（1 起，按 chunk 位置），NULL = 未命中 */
     private Integer firstHitRank;
 
     @TableField(value = "hit_at_k", typeHandler = JsonbHandlers.BooleanMap.class)
@@ -52,7 +59,33 @@ public class EvalRunCase {
     private Double recallAt5;
     private Double ndcgAt10;
     private Double mrr;
+
+    /** 切片级首个命中排名，仅 hitLevel=CHUNK 时有值 */
+    private Integer chunkFirstHitRank;
+
+    @TableField(value = "chunk_hit_at_k", typeHandler = JsonbHandlers.BooleanMap.class)
+    private Map<String, Boolean> chunkHitAtK;
+
+    private Double chunkRecallAt5;
+    private Double chunkNdcgAt10;
+    private Double chunkMrr;
+
+    /** 内容级口径（多标签 + 子串匹配），解决重叠切分导致的假未命中 */
+    private Integer contentFirstHitRank;
+
+    @TableField(value = "content_hit_at_k", typeHandler = JsonbHandlers.BooleanMap.class)
+    private Map<String, Boolean> contentHitAtK;
+
+    private Double contentRecallAt5;
+    private Double contentNdcgAt10;
+    private Double contentMrr;
+
     private Long totalMs;
+    /** 以下为检索链路分阶段耗时，未开启对应阶段时为空 */
+    private Long rewriteMs;
+    private Long vectorMs;
+    private Long bm25Ms;
+    private Long rerankMs;
     private String rewritePath;
     private String rewrittenQuery;
 

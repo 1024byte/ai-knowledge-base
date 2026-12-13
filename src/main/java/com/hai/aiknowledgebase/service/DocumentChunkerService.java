@@ -31,6 +31,7 @@ public class DocumentChunkerService implements DocumentSplitter {
     private static final int FALLBACK_MIN_TOKENS = 400;
     private static final int FALLBACK_MAX_TOKENS = 800;
     private static final int FALLBACK_OVERLAP_TOKENS = 160;
+    private static final int FALLBACK_PARENT_MAX_TOKENS = 2000;
 
     private final ParamValueProvider paramValueProvider;
 
@@ -135,7 +136,7 @@ public class DocumentChunkerService implements DocumentSplitter {
             if (!chunk.contextPrefix().isEmpty()) {
                 chunkMetadata.put("context_prefix", chunk.contextPrefix());
             }
-            // 传递 Chunk 级别的元数据（如 content_type、parent_text）
+            // 传递 Chunk 级别的元数据（如 content_type、parent_index）
             for (Map.Entry<String, String> entry : chunk.metadata().entrySet()) {
                 chunkMetadata.put(entry.getKey(), entry.getValue());
             }
@@ -209,11 +210,13 @@ public class DocumentChunkerService implements DocumentSplitter {
     private MarkdownDocumentChunker createChunker() {
         int maxTokens = paramValueProvider.getInt("chunk.maxTokens", FALLBACK_MAX_TOKENS);
         int overlapTokens = paramValueProvider.getInt("chunk.overlapTokens", FALLBACK_OVERLAP_TOKENS);
+        int parentMaxTokens = paramValueProvider.getInt("chunk.parentMaxTokens", FALLBACK_PARENT_MAX_TOKENS);
         ChunkSizePlan plan = ChunkSizePlan.of(maxTokens, overlapTokens);
         return new MarkdownDocumentChunker(
                 plan.minTokens(),
                 plan.maxTokens(),
                 plan.overlapTokens(),
+                parentMaxTokens,
                 tokenCountEstimator
         );
     }

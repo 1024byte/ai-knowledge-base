@@ -11,9 +11,11 @@ import com.hai.aiknowledgebase.dto.*;
 import com.hai.aiknowledgebase.entity.KnowledgeBase;
 import com.hai.aiknowledgebase.entity.KnowledgeDocument;
 import com.hai.aiknowledgebase.entity.KnowledgeDocumentChunk;
+import com.hai.aiknowledgebase.entity.KnowledgeDocumentParentChunk;
 import com.hai.aiknowledgebase.exception.BusinessException;
 import com.hai.aiknowledgebase.mapper.KnowledgeDocumentChunkMapper;
 import com.hai.aiknowledgebase.mapper.KnowledgeDocumentMapper;
+import com.hai.aiknowledgebase.mapper.KnowledgeDocumentParentChunkMapper;
 import com.hai.aiknowledgebase.retrieve.ChunkIndexManager;
 import com.hai.aiknowledgebase.security.SecurityUtils;
 import dev.langchain4j.data.document.Document;
@@ -91,6 +93,7 @@ public class KnowledgeDocumentService {
 
     private final KnowledgeDocumentMapper knowledgeDocumentMapper;
     private final KnowledgeDocumentChunkMapper knowledgeDocumentChunkMapper;
+    private final KnowledgeDocumentParentChunkMapper knowledgeDocumentParentChunkMapper;
     private final KnowledgeBaseService knowledgeBaseService;
     private final KbPermissionService kbPermissionService;
     private final DocumentParserService documentParserService;
@@ -859,9 +862,16 @@ public class KnowledgeDocumentService {
     private KnowledgeDocumentChunksVO buildChunksResponse(KnowledgeDocument doc,
                                                            List<KnowledgeDocumentChunk> chunks,
                                                            int total) {
+        Map<Long, Integer> parentIndexById = loadParentIndexes(doc.getId());
         List<KnowledgeDocumentChunksVO.ChunkItem> items = new java.util.ArrayList<>(chunks.size());
         for (KnowledgeDocumentChunk chunk : chunks) {
-            items.add(toChunkItem(chunk));
+            KnowledgeDocumentChunksVO.ChunkItem item = toChunkItem(chunk);
+            Integer parentIndex = chunk.getParentChunkId() == null
+                    ? null : parentIndexById.get(chunk.getParentChunkId());
+            if (parentIndex != null) {
+                item.getMetadata().put("parent_index", String.valueOf(parentIndex));
+            }
+            items.add(item);
         }
 
         KnowledgeDocumentChunksVO vo = new KnowledgeDocumentChunksVO();
@@ -870,6 +880,20 @@ public class KnowledgeDocumentService {
         vo.setTotalChunks(total);
         vo.setChunks(items);
         return vo;
+    }
+
+    /** 查询文档下所有父块的「主键 → 序号」映射，供切片响应回填 parent_index */
+    private Map<Long, Integer> loadParentIndexes(Long documentId) {
+        LambdaQueryWrapper<KnowledgeDocumentParentChunk> wrapper = new LambdaQueryWrapper<>();
+        wrapper.eq(KnowledgeDocumentParentChunk::getDocumentId, documentId);
+        List<KnowledgeDocumentParentChunk> parents = knowledgeDocumentParentChunkMapper.selectList(wrapper);
+        Map<Long, Integer> map = new java.util.HashMap<>();
+        if (parents != null) {
+            for (KnowledgeDocumentParentChunk parent : parents) {
+                map.put(parent.getId(), parent.getParentIndex());
+            }
+        }
+        return map;
     }
 
     /**
@@ -895,14 +919,8 @@ public class KnowledgeDocumentService {
         if (chunk.getContentType() != null) {
             meta.put("content_type", chunk.getContentType());
         }
-        if (chunk.getParentText() != null) {
-            meta.put("parent_text", chunk.getParentText());
-        }
-        if (chunk.getParentStart() != null) {
-            meta.put("parent_start", String.valueOf(chunk.getParentStart()));
-        }
-        if (chunk.getParentEnd() != null) {
-            meta.put("parent_end", String.valueOf(chunk.getParentEnd()));
+        if (chunk.getParentChunkId() != null) {
+            meta.put("parent_chunk_id", String.valueOf(chunk.getParentChunkId()));
         }
         item.setMetadata(meta);
         return item;
@@ -978,6 +996,18 @@ public class KnowledgeDocumentService {
         deleteWrapper.eq(KnowledgeDocumentChunk::getDocumentId, documentId);
         knowledgeDocumentChunkMapper.delete(deleteWrapper);
 
+        // 父块按 parent_index 分组重建：父块文本只存一份，子切片只保留外键
+        Map<Integer, List<String>> bodiesByParent = new java.util.TreeMap<>();
+        for (KnowledgeDocumentChunksVO.ChunkItem item : chunks) {
+            Integer parentIndex = parseParentIndex(item.getMetadata());
+            if (parentIndex == null) {
+                continue;
+            }
+            bodiesByParent.computeIfAbsent(parentIndex, k -> new java.util.ArrayList<>())
+                    .add(MarkdownDocumentChunker.stripContextPrefix(item.getText()));
+        }
+        Map<Integer, Long> parentIds = rebuildParentChunks(documentId, bodiesByParent);
+
         int totalTokens = 0;
         for (int i = 0; i < chunks.size(); i++) {
             KnowledgeDocumentChunksVO.ChunkItem item = chunks.get(i);
@@ -990,18 +1020,12 @@ public class KnowledgeDocumentService {
             chunk.setEnabled(item.getEnabled() == null || item.getEnabled());
             chunk.setVectorStatus(VectorStatus.CHUNK_PENDING);
 
+            Integer parentIndex = parseParentIndex(item.getMetadata());
+            chunk.setParentChunkId(parentIndex == null ? null : parentIds.get(parentIndex));
+
             Map<String, String> meta = item.getMetadata();
             if (meta != null) {
                 chunk.setContentType(meta.get("content_type"));
-                chunk.setParentText(meta.get("parent_text"));
-                String ps = meta.get("parent_start");
-                if (ps != null) {
-                    chunk.setParentStart(Integer.parseInt(ps));
-                }
-                String pe = meta.get("parent_end");
-                if (pe != null) {
-                    chunk.setParentEnd(Integer.parseInt(pe));
-                }
             }
 
             knowledgeDocumentChunkMapper.insert(chunk);
@@ -1015,6 +1039,58 @@ public class KnowledgeDocumentService {
 
         log.info("切片保存完成: documentId={}, chunkCount={}, totalTokens={}",
                 documentId, chunks.size(), totalTokens);
+    }
+
+    /**
+     * <h3>重建文档父块</h3>
+     *
+     * <p>按 {@code parent_index} 分组，把同组子切片正文顺序拼接为父块文本后入库。
+     * 父块文本只存一份，子切片仅保留 {@code parent_chunk_id} 外键。</p>
+     *
+     * @param documentId     文档 ID
+     * @param bodiesByParent 父块序号 → 该父块下按顺序排列的子切片正文
+     * @return 父块序号 → 新建父块主键
+     */
+    private Map<Integer, Long> rebuildParentChunks(Long documentId,
+                                                   Map<Integer, List<String>> bodiesByParent) {
+        LambdaQueryWrapper<KnowledgeDocumentParentChunk> deleteWrapper = new LambdaQueryWrapper<>();
+        deleteWrapper.eq(KnowledgeDocumentParentChunk::getDocumentId, documentId);
+        knowledgeDocumentParentChunkMapper.delete(deleteWrapper);
+
+        Map<Integer, Long> parentIds = new java.util.HashMap<>();
+        for (Map.Entry<Integer, List<String>> entry : bodiesByParent.entrySet()) {
+            String parentText = MarkdownDocumentChunker.joinParentBodies(entry.getValue());
+            if (parentText.isBlank()) {
+                continue;
+            }
+            KnowledgeDocumentParentChunk parent = new KnowledgeDocumentParentChunk();
+            parent.setDocumentId(documentId);
+            parent.setParentIndex(entry.getKey());
+            parent.setText(parentText);
+            parent.setTokenCount(tokenCountEstimator.estimateTokenCountInText(parentText));
+            knowledgeDocumentParentChunkMapper.insert(parent);
+            parentIds.put(entry.getKey(), parent.getId());
+        }
+        if (!parentIds.isEmpty()) {
+            log.info("父块重建完成: documentId={}, parentCount={}", documentId, parentIds.size());
+        }
+        return parentIds;
+    }
+
+    /** 从切片元数据读取父块序号（缺失或非法返回 null，表示该切片不归属父块） */
+    private Integer parseParentIndex(Map<String, String> metadata) {
+        if (metadata == null) {
+            return null;
+        }
+        String value = metadata.get("parent_index");
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            return Integer.parseInt(value.trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     // ======================== 快速切片 API ========================
@@ -1099,6 +1175,18 @@ public class KnowledgeDocumentService {
         deleteWrapper.eq(KnowledgeDocumentChunk::getDocumentId, documentId);
         knowledgeDocumentChunkMapper.delete(deleteWrapper);
 
+        // 父块按 parent_index 分组重建：父块文本只存一份，子切片只保留外键
+        Map<Integer, List<String>> bodiesByParent = new java.util.TreeMap<>();
+        for (MarkdownDocumentChunker.Chunk c : chunks) {
+            Integer parentIndex = parseParentIndex(c.metadata());
+            if (parentIndex == null) {
+                continue;
+            }
+            bodiesByParent.computeIfAbsent(parentIndex, k -> new java.util.ArrayList<>())
+                    .add(MarkdownDocumentChunker.stripContextPrefix(c.text()));
+        }
+        Map<Integer, Long> parentIds = rebuildParentChunks(documentId, bodiesByParent);
+
         int totalTokens = 0;
         for (int i = 0; i < chunks.size(); i++) {
             MarkdownDocumentChunker.Chunk c = chunks.get(i);
@@ -1111,14 +1199,12 @@ public class KnowledgeDocumentService {
             chunk.setEnabled(true);
             chunk.setVectorStatus(VectorStatus.CHUNK_PENDING);
 
+            Integer parentIndex = parseParentIndex(c.metadata());
+            chunk.setParentChunkId(parentIndex == null ? null : parentIds.get(parentIndex));
+
             Map<String, String> meta = c.metadata();
             if (meta != null) {
                 chunk.setContentType(meta.get("content_type"));
-                chunk.setParentText(meta.get("parent_text"));
-                String ps = meta.get("parent_start");
-                if (ps != null) chunk.setParentStart(Integer.parseInt(ps));
-                String pe = meta.get("parent_end");
-                if (pe != null) chunk.setParentEnd(Integer.parseInt(pe));
             }
 
             knowledgeDocumentChunkMapper.insert(chunk);
@@ -1855,7 +1941,7 @@ public class KnowledgeDocumentService {
     /**
      * <h3>编辑单个片段（精细化干预）</h3>
      *
-     * <p>修改片段文本或元数据（contextPrefix/contentType/parentText 等），
+     * <p>修改片段文本或元数据（contextPrefix/contentType 等），
      * token 数自动重算，若文档已向量化则异步重算该片段的向量与 BM25 索引，
      * 其余片段不受影响。</p>
      *
@@ -1876,15 +1962,6 @@ public class KnowledgeDocumentService {
         if (dto.getContentType() != null) {
             chunk.setContentType(dto.getContentType());
         }
-        if (dto.getParentText() != null) {
-            chunk.setParentText(dto.getParentText());
-        }
-        if (dto.getParentStart() != null) {
-            chunk.setParentStart(dto.getParentStart());
-        }
-        if (dto.getParentEnd() != null) {
-            chunk.setParentEnd(dto.getParentEnd());
-        }
 
         // token 数自动重算
         String text = chunk.getText() != null ? chunk.getText() : "";
@@ -1893,6 +1970,8 @@ public class KnowledgeDocumentService {
         // 文本变化 → 片段置为待处理 → 向上聚合文档状态 → 异步重算向量
         boolean textChanged = oldText == null || !oldText.equals(text);
         if (textChanged) {
+            // 正文被改写后父块文本已不再对应当前切片，解除父块归属，避免 Auto-Merging 注入旧内容
+            chunk.setParentChunkId(null);
             chunk.setVectorStatus(VectorStatus.CHUNK_PENDING);
             chunk.setVectorError(null);
         }
@@ -1953,10 +2032,8 @@ public class KnowledgeDocumentService {
         String mergedText = merged.toString();
         first.setText(mergedText);
         first.setTokenCount(tokenCountEstimator.estimateTokenCountInText(mergedText));
-        // 父级边界在合并后失效，置空
-        first.setParentText(null);
-        first.setParentStart(null);
-        first.setParentEnd(null);
+        // 父级边界在合并后失效，解除父块归属
+        first.setParentChunkId(null);
         // 合并后文本变化 → 片段置为待处理
         first.setVectorStatus(VectorStatus.CHUNK_PENDING);
         knowledgeDocumentChunkMapper.updateById(first);
@@ -2300,8 +2377,9 @@ public class KnowledgeDocumentService {
      * <h3>构建片段向量元数据</h3>
      *
      * <p>包含 source/document_id/chunk_index/kb_id/chunk_id 以及内容元数据
-     * （content_type/parent_text/parent_start/parent_end），供检索层
-     * 父上下文扩展与检索结果元数据透传使用。</p>
+     * （content_type/parent_chunk_id）。父块正文不再写入向量元数据：
+     * 检索命中后由 Auto-Merging 按 {@code parent_chunk_id} 回表读取，
+     * 保证每个父块只存一份，避免 context 膨胀。</p>
      */
     private Metadata buildChunkMetadata(KnowledgeDocument doc, KnowledgeDocumentChunk chunk) {
         Metadata metadata = Metadata.from("source", doc.getFileName() != null ? doc.getFileName() : "document")
@@ -2312,14 +2390,12 @@ public class KnowledgeDocumentService {
         if (chunk.getContentType() != null) {
             metadata.put("content_type", chunk.getContentType());
         }
-        if (chunk.getParentText() != null) {
-            metadata.put("parent_text", chunk.getParentText());
+        // 标题路径写入元数据：精排输入需要它做主题对齐（旧片段缺失时降级为纯正文）
+        if (chunk.getContextPrefix() != null && !chunk.getContextPrefix().isBlank()) {
+            metadata.put("context_prefix", chunk.getContextPrefix());
         }
-        if (chunk.getParentStart() != null) {
-            metadata.put("parent_start", String.valueOf(chunk.getParentStart()));
-        }
-        if (chunk.getParentEnd() != null) {
-            metadata.put("parent_end", String.valueOf(chunk.getParentEnd()));
+        if (chunk.getParentChunkId() != null) {
+            metadata.put("parent_chunk_id", String.valueOf(chunk.getParentChunkId()));
         }
         return metadata;
     }

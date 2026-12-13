@@ -9,7 +9,7 @@ import java.util.List;
  * 创建评测运行请求。
  *
  * <p>{@code enableRewrite} 由前端展开为布尔值（"跟随参数管理"在前端已解析为当前生效值），
- * 后端不做三态语义。{@code threshold} / {@code rrfK} 为可选，缺省走召回测试默认值。</p>
+ * 后端不做三态语义。{@code threshold} / {@code bm25Threshold} / {@code rrfK} 为可选，缺省走召回测试默认值。</p>
  */
 @Data
 public class EvalRunCreateRequest {
@@ -19,6 +19,7 @@ public class EvalRunCreateRequest {
     private String strategy;
     private Integer topK;
     private Double threshold;
+    private Double bm25Threshold;
     private Integer rrfK;
     private Boolean enableRerank;
     private String rerankStage;

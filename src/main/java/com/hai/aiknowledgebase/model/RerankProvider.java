@@ -23,6 +23,15 @@ import java.util.List;
 @RequiredArgsConstructor
 public class RerankProvider implements Reranker {
 
+    /**
+     * 云端精排单请求候选硬上限。
+     *
+     * <p>阿里云 Rerank 大批量请求的候选文本上限为 200 条，超出直接拒绝；
+     * param_metadata 里 rerank.maxDocs 允许配到 300，所以此处必须兜底钳制，
+     * 否则超限请求会被接口打回并静默降级到本地 ONNX。</p>
+     */
+    private static final int MAX_CLOUD_DOCS = 200;
+
     private final ModelProfileResolver profileResolver;
     private final RerankerService localReranker;
     private final DashScopeReranker dashScopeReranker;
@@ -68,9 +77,21 @@ public class RerankProvider implements Reranker {
             return localReranker.rerank(query, docs, topN, maxDocs, timeoutMs);
         }
         int limit = maxDocs > 0 ? maxDocs : getMaxDocs();
+        // 硬钳制：云端接口单请求最多接受 200 条候选，超出会被拒绝
+        if (limit > MAX_CLOUD_DOCS) {
+            log.warn("云端精排候选数超过平台上限，已钳制: {} -> {}", limit, MAX_CLOUD_DOCS);
+            limit = MAX_CLOUD_DOCS;
+        }
         List<String> candidates = docs.size() > limit ? docs.subList(0, limit) : docs;
         try {
             List<RerankResult> results = dashScopeReranker.rerank(profile, query, candidates);
+            if (results.isEmpty() && !candidates.isEmpty()) {
+                // 云端返回空列表通常是响应结构不匹配 / 模型名不对 / 鉴权异常：
+                // 此处不抛异常，若直接返回空会让整条检索链结果清空且无任何报错，故重试本地并告警
+                log.warn("云端精排返回空结果，回退本地 ONNX: model={}, docs={}",
+                        profile.getModelName(), candidates.size());
+                return localReranker.rerank(query, docs, topN, maxDocs, timeoutMs);
+            }
             return results.size() > topN ? results.subList(0, topN) : results;
         } catch (Exception e) {
             log.warn("云端精排失败，回退本地 ONNX: {}", e.getMessage());

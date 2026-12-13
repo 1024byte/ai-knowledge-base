@@ -3,13 +3,18 @@ package com.hai.aiknowledgebase.retrieve;
 import com.hai.aiknowledgebase.model.RerankResult;
 import com.hai.aiknowledgebase.model.Reranker;
 import com.hai.aiknowledgebase.service.ChineseTokenizerService;
+import com.hai.aiknowledgebase.service.ParamValueProvider;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -35,6 +40,12 @@ public class RerankOrchestrator {
     /** 中文分词服务，用于排除关键词的词级精确匹配（避免子串误杀） */
     private final ChineseTokenizerService tokenizerService;
 
+    /** 参数值读取器：读取精排融合权重等可热更参数 */
+    private final ParamValueProvider paramValueProvider;
+
+    /** 精排分与粗排分的默认融合权重（1.0 = 不融合，仅用精排排序） */
+    private static final double DEFAULT_FUSION_WEIGHT = 1.0;
+
     /**
      * <h3>Cross-Encoder 精排</h3>
      *
@@ -57,8 +68,10 @@ public class RerankOrchestrator {
      */
     public List<RankedResult> rerank(String query, List<RankedResult> candidates,
                                      int maxDocs, long timeoutMs) {
+        // 精排输入补上标题路径/章节上下文：长文档中答案句脱离标题后主题会漂移，
+        // 只喂正文容易被 Cross-Encoder 判为不相关
         List<String> docTexts = candidates.stream()
-                .map(r -> r.getSegment().text())
+                .map(this::rerankText)
                 .collect(Collectors.toList());
 
         List<RerankResult> rerankResults =
@@ -67,9 +80,85 @@ public class RerankOrchestrator {
         List<RankedResult> reranked = new ArrayList<>();
         for (RerankResult rr : rerankResults) {
             RankedResult original = candidates.get(rr.getIndex());
-            reranked.add(new RankedResult(original.getSegment(), rr.getScore()));
+            // 保留原始向量/BM25 分，供精排分融合使用；rerankScore 保留原始 logits 供阈值过滤
+            reranked.add(new RankedResult(original.getSegment(), rr.getScore(),
+                    original.getVectorScore(), original.getBm25Score(), rr.getScore()));
         }
-        return reranked;
+        return fuseWithCoarseScore(reranked);
+    }
+
+    /** 精排输入文本：标题路径 + 正文，缺少标题时退化为正文。 */
+    private String rerankText(RankedResult result) {
+        String prefix = result.getSegment().metadata().getString("context_prefix");
+        if (prefix == null || prefix.isBlank()) {
+            return result.getSegment().text();
+        }
+        return prefix + "\n" + result.getSegment().text();
+    }
+
+    /**
+     * <h3>精排分与粗排分融合</h3>
+     *
+     * <p>Cross-Encoder 单点 logits 容易把「答案句夹在大量无关段落中」的正确片段判为低分，
+     * 直接用精排分替换排序会强化错误。这里把精排分与召回阶段分（向量优先，缺失回退 BM25）
+     * 各自 min-max 归一化后加权融合，权重由 {@code rerank.fusionWeight} 控制（默认 0.7）。</p>
+     *
+     * <p>{@code score} 写融合分用于最终排序，{@code rerankScore} 保留原始 logits，
+     * 保证 {@link #filterByMinScore} 的阈值口径不变。</p>
+     */
+    private List<RankedResult> fuseWithCoarseScore(List<RankedResult> reranked) {
+        if (reranked.size() <= 1) {
+            return reranked;
+        }
+        double weight = paramValueProvider.getDouble("rerank.fusionWeight", DEFAULT_FUSION_WEIGHT);
+        weight = Math.max(0.0, Math.min(1.0, weight));
+        if (weight >= 0.999) {
+            // 默认不融合：保持 Cross-Encoder 原始排序。
+            // 粗排分（向量余弦 0~1 与 BM25 原始分并存）尺度不一致，强行 min-max 融合会放大
+            // BM25 独有候选的权重，反而把原本靠前的正确片段挤到后面。
+            return reranked;
+        }
+
+        int size = reranked.size();
+        double[] rerankRaw = new double[size];
+        double[] coarseRaw = new double[size];
+        for (int i = 0; i < size; i++) {
+            RankedResult r = reranked.get(i);
+            rerankRaw[i] = r.getRerankScore() == null ? r.getScore() : r.getRerankScore();
+            Double vectorScore = r.getVectorScore();
+            Double bm25Score = r.getBm25Score();
+            coarseRaw[i] = vectorScore != null ? vectorScore
+                    : (bm25Score != null ? bm25Score : r.getScore());
+        }
+        double[] rerankNorm = minMaxNormalize(rerankRaw);
+        double[] coarseNorm = minMaxNormalize(coarseRaw);
+
+        List<RankedResult> fused = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            RankedResult r = reranked.get(i);
+            double score = weight * rerankNorm[i] + (1 - weight) * coarseNorm[i];
+            fused.add(new RankedResult(r.getSegment(), score,
+                    r.getVectorScore(), r.getBm25Score(), r.getRerankScore()));
+        }
+        fused.sort(Comparator.comparingDouble(RankedResult::getScore).reversed());
+        log.debug("精排融合完成: 权重={}, 候选={}", weight, size);
+        return fused;
+    }
+
+    /** min-max 归一化到 0~1；全部相等时统一返回 0.5，避免除零。 */
+    private double[] minMaxNormalize(double[] values) {
+        double min = Double.MAX_VALUE;
+        double max = -Double.MAX_VALUE;
+        for (double v : values) {
+            min = Math.min(min, v);
+            max = Math.max(max, v);
+        }
+        double range = max - min;
+        double[] normalized = new double[values.length];
+        for (int i = 0; i < values.length; i++) {
+            normalized[i] = range <= 0 ? 0.5 : (values[i] - min) / range;
+        }
+        return normalized;
     }
 
     /**
@@ -85,7 +174,7 @@ public class RerankOrchestrator {
     public List<RankedResult> filterByMinScore(List<RankedResult> results, double minScore) {
         int beforeFilter = results.size();
         List<RankedResult> filtered = results.stream()
-                .filter(r -> r.getScore() >= minScore)
+                .filter(r -> scoreForThreshold(r) >= minScore)
                 .collect(Collectors.toList());
         if (filtered.isEmpty() && beforeFilter > 0) {
             log.warn("分数阈值过滤剔除了所有片段({} -> 0)，降级保留全部", beforeFilter);
@@ -94,6 +183,14 @@ public class RerankOrchestrator {
         log.info("分数阈值过滤: {} -> {} 个片段 (阈值={})", beforeFilter, filtered.size(),
                 String.format("%.2f", minScore));
         return filtered;
+    }
+
+    /**
+     * 阈值过滤使用的分数口径：精排过的结果用原始 logits（{@code rerankScore}），
+     * 未精排时用当前 score，保证 {@code rerank.minScore} 的语义不因精排融分而改变。
+     */
+    private double scoreForThreshold(RankedResult result) {
+        return result.getRerankScore() != null ? result.getRerankScore() : result.getScore();
     }
 
     /**

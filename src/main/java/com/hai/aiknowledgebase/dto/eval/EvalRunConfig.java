@@ -13,7 +13,7 @@ import java.util.List;
  * 评测运行配置快照。
  *
  * <p>字段与召回测试请求一一对应，保证「复现到召回测试」时配置完整。
- * 其中 {@code threshold} / {@code rrfK} 为后端增补字段（前端文档未列出）。</p>
+ * 其中 {@code threshold} / {@code bm25Threshold} / {@code rrfK} 为后端增补字段（前端文档未列出）。</p>
  */
 @Data
 @Builder
@@ -28,8 +28,11 @@ public class EvalRunConfig {
     /** 每路返回数量 */
     private Integer topK;
 
-    /** 相似度阈值 */
+    /** 向量余弦相似度阈值 */
     private Double threshold;
+
+    /** BM25 相对分数阈值，0 表示不过滤 */
+    private Double bm25Threshold;
 
     /** RRF 平滑系数 */
     private Integer rrfK;

@@ -8,6 +8,8 @@ import com.hai.aiknowledgebase.common.Role;
 import com.hai.aiknowledgebase.dto.*;
 import com.hai.aiknowledgebase.retrieve.RankedResult;
 import com.hai.aiknowledgebase.retrieve.RetrievalCoordinator;
+import com.hai.aiknowledgebase.retrieve.AutoMergeService;
+import com.hai.aiknowledgebase.retrieve.AutoMergeService.PromptUnit;
 import com.hai.aiknowledgebase.entity.ChatHistory;
 import com.hai.aiknowledgebase.entity.TokenUsageLog;
 import com.hai.aiknowledgebase.exception.BusinessException;
@@ -88,9 +90,15 @@ public class ChatService {
     private final PromptValueProvider promptValueProvider;
     /** Token 消耗计量（系统看板数据源） */
     private final TokenUsageRecorder tokenUsageRecorder;
+    /** 父块自动合并：仅影响 Prompt 上下文，引用与评测仍用原始子切片 */
+    private final AutoMergeService autoMergeService;
 
     @Value("${chat.prompt.max-context-tokens:2500}")
     private int maxContextTokens;
+
+    /** 拼入 Prompt 的片段条数硬上限（与 token 预算取较小者），默认 8；0 表示不限制条数，仅由 token 预算兜底 */
+    @Value("${chat.prompt.max-context-chunks:8}")
+    private int maxContextChunks;
 
     @Value("${chat.prompt.max-history-tokens:1000}")
     private int maxHistoryTokens;
@@ -157,7 +165,8 @@ public class ChatService {
                        KbPermissionService kbPermissionService,
                        ParamValueProvider paramValueProvider,
                        PromptValueProvider promptValueProvider,
-                       TokenUsageRecorder tokenUsageRecorder) {
+                       TokenUsageRecorder tokenUsageRecorder,
+                       AutoMergeService autoMergeService) {
         this.chatModelProvider = chatModelProvider;
         this.embeddingStore = embeddingStore;
         this.embeddingModel = embeddingModel;
@@ -171,6 +180,7 @@ public class ChatService {
         this.paramValueProvider = paramValueProvider;
         this.promptValueProvider = promptValueProvider;
         this.tokenUsageRecorder = tokenUsageRecorder;
+        this.autoMergeService = autoMergeService;
     }
 
 
@@ -284,6 +294,8 @@ public class ChatService {
         // Prompt Token 预算同样由参数管理动态下发，未配置时回退 yml
         int contextBudget = paramValueProvider.getInt("chat.maxContextTokens", maxContextTokens);
         int historyBudget = paramValueProvider.getInt("chat.maxHistoryTokens", maxHistoryTokens);
+        // 片段条数硬上限：先按相关性截取 top N，再由 token 预算精修；0 表示不限制条数
+        int maxChunks = paramValueProvider.getInt("chat.maxContextChunks", maxContextChunks);
 
         // 步骤0：查询改写（含指代消解，使用对话历史）
         // 0.1 获取当前会话的 ChatMemory，提取最近 2 轮对话历史
@@ -328,16 +340,17 @@ public class ChatService {
         // 片段引用 → 检索分数映射（用于 SourceSegment.score，score 不在 metadata 中）
         Map<TextSegment, Double> scoreMap = buildScoreMap(rankedResults);
 
-        // 步骤2：构建上下文（Token 预算制：按片段顺序填入，超出预算截断或丢弃）
-        ContextBuildResult contextResult = buildContextWithinBudget(segments, contextBudget);
+        // 步骤2：构建上下文（父块自动合并 + 条数上限 top N + Token 预算三重约束）
+        List<PromptUnit> promptUnits = autoMergeService.merge(segments);
+        ContextBuildResult contextResult = buildContextWithinBudget(promptUnits, contextBudget, maxChunks);
         String context = contextResult.context();
-        log.info("上下文构建: {}/{} 个片段使用, {}/{} token 预算",
-                contextResult.usedSegments(), segments.size(),
+        log.info("上下文构建: {}/{} 个片段进入上下文(条数上限 {}), {}/{} token 预算",
+                contextResult.usedSegments(), segments.size(), maxChunks,
                 contextResult.usedTokens(), contextBudget);
 
         // 生成本轮消息 ID，缓存全量命中片段（带引用编号，与 context 中 [n] 一一对应）供前端查询
         String messageId = UUID.randomUUID().toString();
-        List<SourceSegment> allSourceSegments = buildSourceSegments(contextResult.usedSegmentsList(), scoreMap);
+        List<SourceSegment> allSourceSegments = buildSourceSegments(contextResult.usedUnits(), scoreMap);
         sourceSegmentCache.put(messageId, allSourceSegments);
 
         // 步骤3：构建用户 Prompt（精简模板：参考资料 + 问题）
@@ -406,6 +419,8 @@ public class ChatService {
         // Prompt Token 预算同样由参数管理动态下发，未配置时回退 yml
         int contextBudget = paramValueProvider.getInt("chat.maxContextTokens", maxContextTokens);
         int historyBudget = paramValueProvider.getInt("chat.maxHistoryTokens", maxHistoryTokens);
+        // 片段条数硬上限：先按相关性截取 top N，再由 token 预算精修；0 表示不限制条数
+        int maxChunks = paramValueProvider.getInt("chat.maxContextChunks", maxContextChunks);
 
         chatTaskExecutor.execute(() -> {
             try {
@@ -448,15 +463,17 @@ public class ChatService {
                 // 片段引用 → 检索分数映射（用于 SourceSegment.score，score 不在 metadata 中）
                 final Map<TextSegment, Double> scoreMap = buildScoreMap(rankedResults);
 
-                ContextBuildResult contextResult = buildContextWithinBudget(segments, contextBudget);
+                ContextBuildResult contextResult = buildContextWithinBudget(
+                        autoMergeService.merge(segments), contextBudget, maxChunks);
                 String context = contextResult.context();
-                log.info("上下文构建(stream): {}/{} 个片段使用, {}/{} token 预算",
-                        contextResult.usedSegments(), segments.size(),
+                log.info("上下文构建(stream): {}/{} 个片段进入上下文(条数上限 {}), {}/{} token 预算",
+                        contextResult.usedSegments(), segments.size(), maxChunks,
                         contextResult.usedTokens(), contextBudget);
 
                 // 缓存全量命中片段（带引用编号，与 context 中 [n] 一一对应），供前端查询；
                 // LLM 生成完成后按回答中实际引用的编号过滤并覆盖此缓存（方案D）
-                final List<SourceSegment> allSourceSegments = buildSourceSegments(contextResult.usedSegmentsList(), scoreMap);
+                final List<SourceSegment> allSourceSegments = buildSourceSegments(
+                        contextResult.usedUnits(), scoreMap);
                 sourceSegmentCache.put(messageId, allSourceSegments);
 
                 String userPrompt = buildPrompt(context, question);
@@ -650,35 +667,37 @@ public class ChatService {
     private static final String DOCUMENT_PREVIEW_PATH = "/api/documents/%d/content";
 
     /**
-     * 将实际进入上下文的片段转换为带引用编号的 SourceSegment 列表。
+     * 将实际进入上下文的 Prompt 单元转换为带引用编号的 SourceSegment 列表。
      *
-     * <p>编号 = 下标 + 1，与 {@link #buildContextWithinBudget} 生成的 context 中 [n] 一一对应。
-     * 不去重：即使两段文本相同，在上下文中也是不同编号，需保留独立映射供前端按编号定位原文。</p>
+     * <p>编号 = 子切片在上下文中的出现顺序 + 1，与 {@link #buildContextWithinBudget}
+     * 生成的 context 中 [n] 一一对应。父块合并单元按子切片数量占用多个连续编号，
+     * 引用仍精确落到原始子切片。</p>
      *
-     * <p>空文本片段同样保留并分配编号：{@link #buildContextWithinBudget} 不会跳过空片段，
-     * 若此处跳过会导致后续片段编号与 context 中的 [n] 错位，进而被引用过滤误删。</p>
+     * <p>不去重：即使两段文本相同，在上下文中也是不同编号，需保留独立映射供前端按编号定位原文。</p>
      *
-     * @param usedSegments 实际进入上下文的片段（顺序即编号顺序）
-     * @param scoreMap     片段引用 → 检索分数（来自 RankedResult，按引用身份匹配）；可为 null
+     * @param usedUnits 实际进入上下文的 Prompt 单元（顺序即编号顺序）
+     * @param scoreMap  片段引用 → 检索分数（来自 RankedResult，按引用身份匹配）；可为 null
      */
-    private List<SourceSegment> buildSourceSegments(List<TextSegment> usedSegments,
+    private List<SourceSegment> buildSourceSegments(List<PromptUnit> usedUnits,
                                                     Map<TextSegment, Double> scoreMap) {
         List<SourceSegment> list = new ArrayList<>();
         int idx = 1;
-        for (TextSegment seg : usedSegments) {
-            String text = seg.text();
-            Double score = scoreMap != null ? scoreMap.get(seg) : null;
-            Long docId = readDocId(seg);
-            list.add(SourceSegment.builder()
-                    .index(idx++)
-                    .content(text)
-                    .source(seg.metadata().getString("source"))
-                    .score(score != null ? score : 0.0)
-                    .docId(docId)
-                    .chunkIndex(readChunkIndex(seg))
-                    .category(seg.metadata().getString("category"))
-                    .previewUrl(docId != null ? String.format(DOCUMENT_PREVIEW_PATH, docId) : null)
-                    .build());
+        for (PromptUnit unit : usedUnits) {
+            for (TextSegment seg : unit.children()) {
+                String text = seg.text();
+                Double score = scoreMap != null ? scoreMap.get(seg) : null;
+                Long docId = readDocId(seg);
+                list.add(SourceSegment.builder()
+                        .index(idx++)
+                        .content(text)
+                        .source(seg.metadata().getString("source"))
+                        .score(score != null ? score : 0.0)
+                        .docId(docId)
+                        .chunkIndex(readChunkIndex(seg))
+                        .category(seg.metadata().getString("category"))
+                        .previewUrl(docId != null ? String.format(DOCUMENT_PREVIEW_PATH, docId) : null)
+                        .build());
+            }
         }
         return list;
     }
@@ -1194,16 +1213,16 @@ public class ChatService {
      * 偶数索引（0,2,4...）放前面，奇数索引倒序（...,3,1）放后面，
      * 确保最相关的两个片段占据首尾高关注位置，缓解 LLM "lost in the middle" 问题。</p>
      */
-    private List<TextSegment> sandwichOrder(List<TextSegment> segments) {
-        if (segments.size() <= 2) return new ArrayList<>(segments);
+    private List<PromptUnit> sandwichOrder(List<PromptUnit> units) {
+        if (units.size() <= 2) return new ArrayList<>(units);
 
-        List<TextSegment> result = new ArrayList<>();
-        for (int i = 0; i < segments.size(); i += 2) {
-            result.add(segments.get(i));
+        List<PromptUnit> result = new ArrayList<>();
+        for (int i = 0; i < units.size(); i += 2) {
+            result.add(units.get(i));
         }
-        int start = segments.size() % 2 == 0 ? segments.size() - 1 : segments.size() - 2;
+        int start = units.size() % 2 == 0 ? units.size() - 1 : units.size() - 2;
         for (int i = start; i >= 1; i -= 2) {
-            result.add(segments.get(i));
+            result.add(units.get(i));
         }
         return result;
     }
@@ -1249,24 +1268,31 @@ public class ChatService {
         return new HashSet<>(kbPermissionService.getVisibleKbIds(userId));
     }
 
-    private ContextBuildResult buildContextWithinBudget(List<TextSegment> segments, int maxTokens) {
-        if (segments == null || segments.isEmpty()) {
+    private ContextBuildResult buildContextWithinBudget(List<PromptUnit> units, int maxTokens, int maxChunks) {
+        if (units == null || units.isEmpty()) {
             return new ContextBuildResult("", 0, 0, List.of());
         }
 
         StringBuilder contextBuilder = new StringBuilder();
-        List<TextSegment> usedList = new ArrayList<>();
+        List<PromptUnit> usedList = new ArrayList<>();
         int usedTokens = 0;
         int usedSegments = 0;
         String separator = "\n\n";
         int separatorTokens = tokenCountEstimator.estimateTokenCountInText(separator);
 
-        List<TextSegment> ordered = sandwichOrder(segments);
-        int nextIndex = 1; // 分配给下一个片段的引用编号 [n]
-        for (int i = 0; i < ordered.size(); i++) {
-            TextSegment seg = ordered.get(i);
-            String text = seg.text();
-            String blockHeader = String.format("[%d] 来源：%s\n", nextIndex, sourceLabelOf(seg));
+        // 条数硬上限：units 已按相关性降序，先截取 top maxChunks 再做三明治重排；
+        // 取 top N 由条数决定，token 预算在此基础上做二次精修。maxChunks<=0 表示不限制条数。
+        List<PromptUnit> pool = units;
+        if (maxChunks > 0 && pool.size() > maxChunks) {
+            pool = new ArrayList<>(pool.subList(0, maxChunks));
+        }
+        List<PromptUnit> ordered = sandwichOrder(pool);
+        int nextIndex = 1; // 分配给下一个子切片的引用编号 [n]
+        for (PromptUnit unit : ordered) {
+            TextSegment promptSegment = unit.promptSegment();
+            String text = promptSegment.text();
+            int childCount = Math.max(1, unit.children().size());
+            String blockHeader = buildBlockHeader(nextIndex, childCount, promptSegment);
             String candidate = blockHeader + text;
             int candidateTokens = tokenCountEstimator.estimateTokenCountInText(candidate);
             boolean firstBlock = usedList.isEmpty();
@@ -1278,9 +1304,9 @@ public class ChatService {
                 }
                 contextBuilder.append(candidate);
                 usedTokens += totalAddTokens;
-                usedList.add(seg);
-                nextIndex++;
-                usedSegments++;
+                usedList.add(unit);
+                nextIndex += childCount;
+                usedSegments += childCount;
             } else {
                 int remainingTokens = maxTokens - usedTokens - (firstBlock ? 0 : separatorTokens);
                 int headerTokens = tokenCountEstimator.estimateTokenCountInText(blockHeader);
@@ -1293,15 +1319,29 @@ public class ChatService {
                     contextBuilder.append(blockHeader).append(truncated);
                     usedTokens += tokenCountEstimator.estimateTokenCountInText(blockHeader + truncated)
                             + (firstBlock ? 0 : separatorTokens);
-                    usedList.add(seg);
-                    nextIndex++;
-                    usedSegments++;
+                    usedList.add(unit);
+                    nextIndex += childCount;
+                    usedSegments += childCount;
                 }
                 break;
             }
         }
 
         return new ContextBuildResult(contextBuilder.toString(), usedSegments, usedTokens, usedList);
+    }
+
+    /**
+     * 构建上下文档编号头。
+     *
+     * <p>父块合并后一个块对应多个子切片，编号头按子切片数量生成（如 {@code [3][4]}），
+     * 保证回答里的 [n] 与来源列表的编号 1:1 对应，引用仍可精确定位到原始子切片。</p>
+     */
+    private String buildBlockHeader(int startIndex, int childCount, TextSegment promptSegment) {
+        StringBuilder header = new StringBuilder();
+        for (int i = 0; i < childCount; i++) {
+            header.append('[').append(startIndex + i).append(']');
+        }
+        return header.append(" 来源：").append(sourceLabelOf(promptSegment)).append('\n').toString();
     }
 
     /**
@@ -1524,11 +1564,11 @@ public class ChatService {
      * 上下文构建结果
      *
      * @param context         已带 [n] 编号与来源标注的上下文文本
-     * @param usedSegments    实际进入上下文的片段数量
+     * @param usedSegments    实际进入上下文的子切片数量（父块单元按其子切片数计数）
      * @param usedTokens      上下文消耗的 token 数
-     * @param usedSegmentsList 实际进入上下文的片段列表，顺序与 context 中的 [n] 编号一一对应（编号 = 下标 + 1）
+     * @param usedUnits       实际进入上下文的 Prompt 单元，顺序与 context 中的 [n] 编号一一对应
      */
     private record ContextBuildResult(String context, int usedSegments, int usedTokens,
-                                      List<TextSegment> usedSegmentsList) {
+                                      List<PromptUnit> usedUnits) {
     }
 }

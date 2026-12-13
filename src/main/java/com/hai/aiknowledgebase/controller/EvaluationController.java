@@ -1,14 +1,23 @@
 package com.hai.aiknowledgebase.controller;
 
 import com.hai.aiknowledgebase.common.Result;
+import com.hai.aiknowledgebase.dto.eval.EvalAblationVO;
+import com.hai.aiknowledgebase.dto.eval.EvalBaselineRequest;
+import com.hai.aiknowledgebase.dto.eval.EvalBaselineVO;
 import com.hai.aiknowledgebase.dto.eval.EvalCaseRequest;
+import com.hai.aiknowledgebase.dto.eval.EvalComparisonVO;
 import com.hai.aiknowledgebase.dto.eval.EvalDatasetVO;
 import com.hai.aiknowledgebase.dto.eval.EvalRunCaseDetailVO;
 import com.hai.aiknowledgebase.dto.eval.EvalRunCreateRequest;
 import com.hai.aiknowledgebase.dto.eval.EvalRunDetailVO;
+import com.hai.aiknowledgebase.dto.eval.EvalTrendVO;
 import com.hai.aiknowledgebase.exception.BusinessException;
+import com.hai.aiknowledgebase.service.EvalAblationService;
+import com.hai.aiknowledgebase.service.EvalBaselineService;
+import com.hai.aiknowledgebase.service.EvalComparisonService;
 import com.hai.aiknowledgebase.service.EvalDatasetService;
 import com.hai.aiknowledgebase.service.EvalRunService;
+import com.hai.aiknowledgebase.service.EvalTrendService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.HttpHeaders;
@@ -38,6 +47,10 @@ public class EvaluationController {
 
     private final EvalDatasetService datasetService;
     private final EvalRunService runService;
+    private final EvalBaselineService baselineService;
+    private final EvalComparisonService comparisonService;
+    private final EvalAblationService ablationService;
+    private final EvalTrendService trendService;
 
     @GetMapping("/datasets")
     public Result<List<EvalDatasetVO>> datasets(@RequestParam(required = false) Long kbId,
@@ -80,7 +93,10 @@ public class EvaluationController {
     }
 
     /**
-     * 从文档片段自动生成评测 Case。
+     * 提交「从文档片段自动生成评测 Case」任务。
+     *
+     * <p>生成需要多次调用 LLM，耗时远超 HTTP 超时，因此接口只返回 taskId，
+     * 前端通过 {@code GET /generate-tasks/{taskId}} 轮询进度。</p>
      *
      * @param datasetId 目标评测集
      * @param request   documentIds 可选（空=用该 KB 下全部已切片文档）；
@@ -90,8 +106,19 @@ public class EvaluationController {
     @PostMapping("/datasets/{id}/cases/generate")
     public Result<Map<String, Object>> generateCases(@PathVariable Long id,
                                                      @RequestBody GenerateRequest request) {
-        return Result.success(datasetService.generateFromDocuments(
+        return Result.success(datasetService.startGenerate(
                 id, request.documentIds(), request.chunksPerDoc(), request.questionsPerChunk()));
+    }
+
+    @GetMapping("/generate-tasks/{taskId}")
+    public Result<Map<String, Object>> generateTask(@PathVariable Long taskId) {
+        return Result.success(datasetService.generateTask(taskId));
+    }
+
+    @PostMapping("/generate-tasks/{taskId}/cancel")
+    public Result<Void> cancelGenerateTask(@PathVariable Long taskId) {
+        datasetService.cancelGenerateTask(taskId);
+        return Result.success();
     }
 
     @PutMapping("/datasets/{id}/cases/{caseId}")
@@ -151,6 +178,61 @@ public class EvaluationController {
         return Result.success();
     }
 
+    @PostMapping("/runs/{id}/baseline")
+    public Result<EvalBaselineVO> createBaseline(@PathVariable Long id,
+                                                 @RequestBody EvalBaselineRequest request) {
+        return Result.success(baselineService.create(id, request));
+    }
+
+    @GetMapping("/datasets/{id}/baselines")
+    public Result<List<EvalBaselineVO>> baselines(@PathVariable Long id,
+                                                  @RequestParam(required = false) String status) {
+        return Result.success(baselineService.list(id, status));
+    }
+
+    @PutMapping("/baselines/{id}")
+    public Result<EvalBaselineVO> updateBaseline(@PathVariable Long id,
+                                                 @RequestBody EvalBaselineRequest request) {
+        return Result.success(baselineService.update(id, request));
+    }
+
+    @PostMapping("/baselines/{id}/archive")
+    public Result<Void> archiveBaseline(@PathVariable Long id) {
+        baselineService.archive(id);
+        return Result.success();
+    }
+
+    @PostMapping("/baselines/{id}/restore")
+    public Result<Void> restoreBaseline(@PathVariable Long id) {
+        baselineService.restore(id);
+        return Result.success();
+    }
+
+    @DeleteMapping("/baselines/{id}")
+    public Result<Void> deleteBaseline(@PathVariable Long id) {
+        baselineService.delete(id);
+        return Result.success();
+    }
+
+    @GetMapping("/runs/{id}/compare")
+    public Result<EvalComparisonVO> compareRun(@PathVariable Long id,
+                                               @RequestParam(required = false) Long baselineId) {
+        return Result.success(comparisonService.compare(id, baselineId));
+    }
+
+    @PostMapping("/runs/ablation-compare")
+    public Result<EvalAblationVO> compareAblation(@RequestBody AblationRequest request) {
+        return Result.success(ablationService.compare(request.runIds(), request.baselineRunId()));
+    }
+
+    @GetMapping("/datasets/{id}/trend")
+    public Result<EvalTrendVO> trend(@PathVariable Long id,
+                                     @RequestParam(required = false) Integer limit,
+                                     @RequestParam(required = false) String metrics,
+                                     @RequestParam(required = false) String configHash) {
+        return Result.success(trendService.trend(id, limit, metrics, configHash));
+    }
+
     @DeleteMapping("/runs/{id}")
     public Result<Void> deleteRun(@PathVariable Long id) {
         runService.delete(id);
@@ -195,6 +277,10 @@ public class EvaluationController {
                 .header(HttpHeaders.CONTENT_DISPOSITION,
                         "attachment; filename=evaluation-run-" + id + "." + extension)
                 .body(content);
+    }
+
+    /** 多 Run 消融对比请求；baselineRunId 为空时使用最早运行的 Run。 */
+    public record AblationRequest(List<Long> runIds, Long baselineRunId) {
     }
 
     /** 创建与修改评测集共用的请求体；修改时忽略 kbId。 */

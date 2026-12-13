@@ -24,8 +24,22 @@ public class EvalRunVO {
     private Integer progress;
     private Integer totalCases;
     private Double hitRateAt5;
+    /** hitRateAt5 对应的指标口径：CONTENT（内容级/文本命中）/ CHUNK / DOCUMENT */
+    private String hitRateLevel;
     private Long avgMs;
     private Long totalMs;
+
+    private Boolean isRelease;
+    private String versionLabel;
+
+    /** 该运行作为基线时的基线 ID 与名称 */
+    private Long baselineId;
+    private String baselineName;
+    private Boolean isDefaultBaseline;
+
+    /** 当前运行 Hit Rate@5 与默认基线运行 Hit Rate@5 的差值 */
+    private Double deltaHitRateAt5;
+
     private String createdBy;
     private LocalDateTime startedAt;
     private LocalDateTime finishedAt;

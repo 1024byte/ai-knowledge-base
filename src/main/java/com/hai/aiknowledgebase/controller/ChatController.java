@@ -134,7 +134,8 @@ public class ChatController {
         if (messageId == null || messageId.trim().isEmpty()) {
             throw new BusinessException(400, "消息ID不能为空");
         }
-        List<SourceSegment> sources = chatService.getSources(messageId);
+        Long userId = SecurityUtils.getCurrentUserId();
+        List<SourceSegment> sources = chatService.getSources(messageId, userId);
         return Result.success(sources);
     }
 

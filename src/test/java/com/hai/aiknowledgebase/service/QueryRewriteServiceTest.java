@@ -179,7 +179,7 @@ class QueryRewriteServiceTest {
                     .build();
 
             when(llmQueryRewriter.isAvailable()).thenReturn(true);
-            when(llmQueryRewriter.rewrite(anyString(), anyList(), anyBoolean())).thenReturn(llmResult);
+            when(llmQueryRewriter.rewrite(anyString(), anyList())).thenReturn(llmResult);
 
             RewriteRequest request = RewriteRequest.builder()
                     .query("它是什么")

@@ -1,7 +1,5 @@
 package com.hai.aiknowledgebase.queryrewrite;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 import com.hai.aiknowledgebase.config.ThresholdsConfig;
 import com.hai.aiknowledgebase.dto.QueryRewriteResult;
 import com.hai.aiknowledgebase.dto.RewritePath;
@@ -90,12 +88,6 @@ public class LlmQueryRewriter {
     @Value("${query-rewrite.local-llm.enabled:false}")
     private boolean enabled;
 
-    /** 改写缓存：query → 改写结果（仅首轮无历史场景写入） */
-    private final Cache<String, QueryRewriteResult> cache = Caffeine.newBuilder()
-            .maximumSize(2000)
-            .expireAfterWrite(10, TimeUnit.MINUTES)
-            .build();
-
     /** 查询改写专用线程池，用于 LLM 调用的超时控制 */
     private final ThreadPoolTaskExecutor rewriteTaskExecutor;
 
@@ -135,19 +127,6 @@ public class LlmQueryRewriter {
      * @return 改写结果
      */
     public QueryRewriteResult rewrite(String query, List<String> history) {
-        return rewrite(query, history, false);
-    }
-
-    /**
-     * 执行查询改写
-     *
-     * @param query       原始查询
-     * @param history     对话历史（可选，用于指代消解上下文）
-     * @param bypassCache 是否绕过改写缓存：召回测试调参时需跳过缓存，
-     *                    否则同一 query 在缓存有效期内不会重新计算保真度
-     * @return 改写结果
-     */
-    public QueryRewriteResult rewrite(String query, List<String> history, boolean bypassCache) {
         if (!isAvailable()) {
             return fallback(query, "LLM_UNAVAILABLE");
         }
@@ -155,16 +134,7 @@ public class LlmQueryRewriter {
         // 当前改写模型的来源标签：本地(Ollama) / 云端(通义/DeepSeek等)，用于动态日志
         String providerLabel = currentProviderLabel();
 
-        // 1. 检查缓存（仅首轮无历史场景；调参场景可绕过）
-        if (cacheable(history) && !bypassCache) {
-            QueryRewriteResult cached = cache.getIfPresent(query);
-            if (cached != null) {
-                log.debug("改写缓存命中: {} → {}", query, cached.getRewrittenQuery());
-                return cached;
-            }
-        }
-
-        // 2. 完整问句直接使用原查询：小模型改写这类查询时容易截断题干，收益为负
+        // 1. 完整问句直接使用原查询：小模型改写这类查询时容易截断题干，收益为负
         // 判定逻辑与 QueryRouter 共享 QueryClassifier，保证 Router 漏拦截时这里的行为一致
         if (classifier.isSelfContainedQuestion(query)) {
             log.info("查询已是完整问句，跳过改写: {}", query);
@@ -179,9 +149,6 @@ public class LlmQueryRewriter {
                     .path(RewritePath.NONE)
                     .effectiveRewrite(false)
                     .build();
-            if (cacheable(history) && !bypassCache) {
-                cache.put(query, direct);
-            }
             return direct;
         }
 
@@ -253,9 +220,6 @@ public class LlmQueryRewriter {
                 .effectiveRewrite(effectiveRewrite)
                 .build();
 
-        if (cacheable(history) && !bypassCache) {
-            cache.put(query, result);
-        }
         log.info("{} 改写: {} → {} (子查询: {}, 保真度: {})",
                 providerLabel, query, rewritten, finalSubQueries.size(), String.format("%.3f", fidelity));
         return result;
@@ -275,17 +239,6 @@ public class LlmQueryRewriter {
         return profile.getProvider() == ModelProviderType.OLLAMA
                 ? "本地 OLLAMA"
                 : "云端 " + profile.getProvider().name();
-    }
-
-    /**
-     * 是否允许读写改写缓存。
-     *
-     * <p>改写 Prompt 由「对话历史 + 查询」共同决定，而历史每轮都在变：
-     * 带历史时缓存命中率接近于零，且同一句查询在不同轮次可能命中别轮的改写结果。
-     * 因此只对首轮（无历史）场景缓存，此时结果与用户无关，可安全共享。</p>
-     */
-    private static boolean cacheable(List<String> history) {
-        return history == null || history.isEmpty();
     }
 
     private String buildPrompt(String query, List<String> history) {

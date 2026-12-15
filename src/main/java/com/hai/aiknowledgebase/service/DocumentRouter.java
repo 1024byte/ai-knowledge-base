@@ -1,5 +1,7 @@
 package com.hai.aiknowledgebase.service;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.hai.aiknowledgebase.common.CustomDocument;
 import dev.langchain4j.model.TokenCountEstimator;
 import lombok.RequiredArgsConstructor;
@@ -8,8 +10,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 /**
  * <h2>文档切片路由器</h2>
@@ -47,9 +48,12 @@ public class DocumentRouter {
 
     /**
      * Chunker 实例缓存，Key 为「min_max_overlap」参数组合，
-     * 避免为每个文档重复创建切片器。
+     * 避免为每个文档重复创建切片器；限制容量并按访问时间过期，防止调参导致无限累积。
      */
-    private final Map<String, MarkdownDocumentChunker> chunkerCache = new ConcurrentHashMap<>();
+    private final Cache<String, MarkdownDocumentChunker> chunkerCache = Caffeine.newBuilder()
+            .maximumSize(32)
+            .expireAfterAccess(1, TimeUnit.HOURS)
+            .build();
 
     /**
      * 路由入口：Excel/CSV 按行切分，其余格式按统一参数切分。
@@ -91,7 +95,7 @@ public class DocumentRouter {
 
         String cacheKey = buildCacheKey(plan.minTokens(), plan.maxTokens(),
                 plan.overlapTokens(), parentMaxTokens);
-        MarkdownDocumentChunker chunker = chunkerCache.computeIfAbsent(cacheKey, key ->
+        MarkdownDocumentChunker chunker = chunkerCache.get(cacheKey, key ->
                 new MarkdownDocumentChunker(plan.minTokens(), plan.maxTokens(), plan.overlapTokens(),
                         parentMaxTokens, tokenEstimator));
 

@@ -1,5 +1,6 @@
 package com.hai.aiknowledgebase.retrieve;
 
+import com.hai.aiknowledgebase.common.KeywordIndex;
 import dev.langchain4j.data.segment.TextSegment;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -75,6 +76,17 @@ public class KeywordRetriever {
                 Long chunkId = parseChunkIdFromDocId(docId);
                 if (chunkId != null) {
                     metadata.put("chunk_id", String.valueOf(chunkId));
+                }
+                // 补齐父块 ID 与标题路径：仅 BM25 命中（未走向量路径）的片段
+                // 也需要参与 Auto-Merging 父块合并与精排主题对齐，否则会被 readParentChunkId 跳过
+                KeywordIndex.ChunkMeta chunkMeta = chunkIndexManager.getKeywordIndex().getChunkMeta(docId);
+                if (chunkMeta != null) {
+                    if (chunkMeta.parentChunkId() != null) {
+                        metadata.put("parent_chunk_id", String.valueOf(chunkMeta.parentChunkId()));
+                    }
+                    if (chunkMeta.contextPrefix() != null && !chunkMeta.contextPrefix().isBlank()) {
+                        metadata.put("context_prefix", chunkMeta.contextPrefix());
+                    }
                 }
                 TextSegment segment = TextSegment.from(text, metadata);
 

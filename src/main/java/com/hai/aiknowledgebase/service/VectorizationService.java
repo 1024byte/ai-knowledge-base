@@ -196,7 +196,10 @@ public class VectorizationService {
                 // 1. 对文本进行中文分词
                 // 2. 更新每个词在倒排索引中的文档频率
                 // 3. 存储文档原文用于检索时返回
-                keywordIndex.index(chunkId, segments.get(i).text());
+                // 该流程不建父块表，parent_chunk_id 为 null；标题路径取自切片元数据，供精排主题对齐
+                keywordIndex.index(chunkId, segments.get(i).text(),
+                        KeywordIndex.ChunkMeta.of(null,
+                                segments.get(i).metadata().getString("context_prefix")));
             }
             log.info("BM25 关键词索引完成: docId={}, chunks={}",
                     docId, segments.size());

@@ -125,11 +125,9 @@ public class RecallTestService {
         List<String> rewriteExcludeKeywords = new ArrayList<>();
         if (enableRewrite) {
             long rewriteStart = System.currentTimeMillis();
-            // 调参场景绕过改写缓存，保证保真度阈值变更后可立即观测
             QueryRewriteResult rewriteResult = queryRewriteService.rewrite(RewriteRequest.builder()
                     .query(query)
                     .strategy(recallRewriteStrategy())
-                    .bypassCache(true)
                     .forceEnable(forceRewrite)
                     .build());
             rewriteMs = System.currentTimeMillis() - rewriteStart;

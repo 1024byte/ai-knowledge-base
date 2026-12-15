@@ -101,7 +101,8 @@ public class ChunkIndexManager {
             // 同时查询 source（文件名）、chunk_id（片段主键）用于重建 chunkId
             String sql = String.format(
                     "SELECT embedding_id, text, metadata->>'source' AS source, metadata->>'document_id' AS doc_id, " +
-                    "metadata->>'kb_id' AS kb_id, metadata->>'chunk_id' AS chunk_id " +
+                    "metadata->>'kb_id' AS kb_id, metadata->>'chunk_id' AS chunk_id, " +
+                    "metadata->>'parent_chunk_id' AS parent_chunk_id, metadata->>'context_prefix' AS context_prefix " +
                     "FROM %s " +
                     "ORDER BY metadata->>'kb_id', metadata->>'document_id', embedding_id",
                     tableName
@@ -156,7 +157,12 @@ public class ChunkIndexManager {
                 String chunkId = (kbId != null && !kbId.isBlank())
                         ? kbId + "_" + source + "_" + suffix
                         : source + "_" + suffix;
-                keywordIndex.index(chunkId, text);
+                // 父块 ID 与标题路径一并放入内存：仅 BM25 命中的片段也需要参与父块合并与精排主题对齐
+                Object parentObj = row.get("parent_chunk_id");
+                Long parentChunkId = parentObj == null ? null : parseChunkId(parentObj);
+                String contextPrefix = (String) row.get("context_prefix");
+                keywordIndex.index(chunkId, text,
+                        KeywordIndex.ChunkMeta.of(parentChunkId, contextPrefix));
                 chunkIndex++;
                 indexedCount++;
             }

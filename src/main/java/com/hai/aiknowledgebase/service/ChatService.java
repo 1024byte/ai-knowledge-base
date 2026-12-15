@@ -73,10 +73,6 @@ public class ChatService {
                     log.debug("ChatMemory 缓存过期: sessionId={}, cause={}", key, cause))
             .build();
 
-    private final Cache<String, List<SourceSegment>> sourceSegmentCache = Caffeine.newBuilder()
-            .maximumSize(500)
-            .expireAfterWrite(10, TimeUnit.MINUTES)
-            .build();
     private final ChatMemoryStore chatMemoryStore;
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     private final RetrievalCoordinator retrievalCoordinator;
@@ -306,7 +302,6 @@ public class ChatService {
         RewriteRequest rewriteRequest = RewriteRequest.builder()
                 .query(question)
                 .truncatedHistory(truncatedHistory)
-                .sessionId(sessionId)
                 .strategy(rewriteStrategyOverride())//默认策略为 SIMPLE_REWRITE
                 .build();
         QueryRewriteResult rewriteResult = queryRewriteService.rewrite(rewriteRequest);
@@ -348,10 +343,9 @@ public class ChatService {
                 contextResult.usedSegments(), segments.size(), maxChunks,
                 contextResult.usedTokens(), contextBudget);
 
-        // 生成本轮消息 ID，缓存全量命中片段（带引用编号，与 context 中 [n] 一一对应）供前端查询
+        // 生成本轮消息 ID（用于消息落库与前端引用定位）
         String messageId = UUID.randomUUID().toString();
         List<SourceSegment> allSourceSegments = buildSourceSegments(contextResult.usedUnits(), scoreMap);
-        sourceSegmentCache.put(messageId, allSourceSegments);
 
         // 步骤3：构建用户 Prompt（精简模板：参考资料 + 问题）
         String userPrompt = buildPrompt(context, question);
@@ -374,7 +368,6 @@ public class ChatService {
         // 步骤6：方案D —— 提取回答中实际引用的 [n] 编号，只保留被真正引用的来源片段
         Set<Integer> cited = extractCitedIndexes(answer);
         List<SourceSegment> filteredSegments = filterByCitations(allSourceSegments, cited);
-        sourceSegmentCache.put(messageId, filteredSegments);
         log.info("引用过滤: 回答标注编号={}, 命中片段 {}/{}", cited, filteredSegments.size(), allSourceSegments.size());
         // 步骤7：原子写入 DB + ChatMemory（失败时回滚 DB 中的 user 消息）
         // 直接落库结构化引用片段，历史消息可离线回看编号、正文快照与预览链接
@@ -431,7 +424,6 @@ public class ChatService {
                 RewriteRequest rewriteRequest = RewriteRequest.builder()
                         .query(question)
                         .truncatedHistory(truncatedHistory)
-                        .sessionId(sessionId)
                         .strategy(rewriteStrategyOverride())
                         .build();
                 QueryRewriteResult rewriteResult = queryRewriteService.rewrite(rewriteRequest);
@@ -470,11 +462,10 @@ public class ChatService {
                         contextResult.usedSegments(), segments.size(), maxChunks,
                         contextResult.usedTokens(), contextBudget);
 
-                // 缓存全量命中片段（带引用编号，与 context 中 [n] 一一对应），供前端查询；
-                // LLM 生成完成后按回答中实际引用的编号过滤并覆盖此缓存（方案D）
+                // 命中片段带引用编号，与 context 中 [n] 一一对应；
+                // 流式回答完成后按实际引用编号过滤后再推送（方案D）
                 final List<SourceSegment> allSourceSegments = buildSourceSegments(
                         contextResult.usedUnits(), scoreMap);
-                sourceSegmentCache.put(messageId, allSourceSegments);
 
                 String userPrompt = buildPrompt(context, question);
 
@@ -528,10 +519,9 @@ public class ChatService {
                             log.info("LLM 流式生成完成，耗时 {} ms, 总字符数 {}", elapsed, answerText.length());
                             recordChatUsage(response, allMessages, answerText, elapsed, sessionId, userId, kbId);
 
-                            // 方案D：提取回答中实际引用的 [n] 编号，只保留被真正引用的来源片段并更新缓存
+                            // 方案D：提取回答中实际引用的 [n] 编号，只保留被真正引用的来源片段
                             Set<Integer> cited = extractCitedIndexes(answerText);
                             List<SourceSegment> filteredSegments = filterByCitations(allSourceSegments, cited);
-                            sourceSegmentCache.put(messageId, filteredSegments);
                             log.info("引用过滤(stream): 回答标注编号={}, 命中片段 {}/{}",
                                     cited, filteredSegments.size(), allSourceSegments.size());
                             // 方案C：推送过滤后的精确来源片段，覆盖前端此前展示的全量列表
@@ -794,27 +784,27 @@ public class ChatService {
      * 获取指定消息的命中知识片段
      *
      * @param messageId 由 chatStream 生成的每轮问答唯一标识
+     * @param userId    当前登录用户 ID，用于消息归属校验
      * @return 命中片段列表，未命中时返回空列表
      */
-    public List<SourceSegment> getSources(String messageId) {
+    public List<SourceSegment> getSources(String messageId, Long userId) {
+        requireLogin(userId);
         if (messageId == null || messageId.isBlank()) {
             return Collections.emptyList();
         }
-        // 优先读缓存（刚生成完的热数据）
-        List<SourceSegment> cached = sourceSegmentCache.getIfPresent(messageId);
-        if (cached != null) {
-            return cached;
-        }
-        // 缓存失效（TTL 过期 / 服务重启 / 多实例）时回表，保证历史消息引用可追溯
         LambdaQueryWrapper<ChatHistory> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(ChatHistory::getMessageId, messageId)
                 .eq(ChatHistory::getRole, "assistant")
                 .last("LIMIT 1");
-        List<SourceSegment> segments = getSegmentsFromChat(chatHistoryMapper.selectOne(wrapper));
-        if (!segments.isEmpty()) {
-            sourceSegmentCache.put(messageId, segments);
+        ChatHistory record = chatHistoryMapper.selectOne(wrapper);
+        if (record == null) {
+            return Collections.emptyList();
         }
-        return segments;
+        // 消息归属校验：防止凭 messageId 读取他人会话的引用片段
+        if (record.getUserId() == null || !userId.toString().equals(record.getUserId())) {
+            throw new BusinessException(403, "无权访问该消息");
+        }
+        return getSegmentsFromChat(record);
     }
 
     /**

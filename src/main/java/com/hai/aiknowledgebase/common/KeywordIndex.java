@@ -5,6 +5,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 /**
@@ -71,6 +72,26 @@ public class KeywordIndex {
     private final Map<String, String> docs = new ConcurrentHashMap<>();
 
     /**
+     * 片段检索元数据：父块 ID 与标题路径。
+     *
+     * <p>BM25 命中的片段与向量命中一样属于某个父块，检索时需要把这两个字段填回
+     * TextSegment 元数据，供 Auto-Merging（按 parent_chunk_id 合并父块）与精排
+     * （按 context_prefix 做主题对齐）使用。数据来源于向量库 metadata 或子切片表，
+     * 本结构只是检索期的内存副本。</p>
+     */
+    public record ChunkMeta(Long parentChunkId, String contextPrefix) {
+        /** 两个字段都为空时返回 null，避免为无父块片段存储空对象 */
+        public static ChunkMeta of(Long parentChunkId, String contextPrefix) {
+            boolean noPrefix = contextPrefix == null || contextPrefix.isBlank();
+            return parentChunkId == null && noPrefix ? null
+                    : new ChunkMeta(parentChunkId, contextPrefix);
+        }
+    }
+
+    /** docId → 检索元数据，生命周期与 {@link #docs} 一致（index 写入、remove/clear 清理） */
+    private final Map<String, ChunkMeta> chunkMetas = new ConcurrentHashMap<>();
+
+    /**
      * 倒排索引：term → (docId → 词频)。
      * 外层 Map 的 Key 是分词后的词条，Value 是该词条在哪些文档中出现及出现次数。
      * 使用 ConcurrentHashMap 保证线程安全。
@@ -80,9 +101,13 @@ public class KeywordIndex {
     /**
      * 平均文档长度（字符数）。
      * 用于 BM25 算法的长度归一化。使用 volatile 保证多线程可见性。
-     * 值在每次索引操作（index/remove）后自动更新。
+     * 由 {@link #totalDocLength} / {@code docs.size()} 增量维护，
+     * 不在每次写入时全量重算（全量重算会让启动重建索引退化为 O(N²)）。
      */
     private volatile double avgDocLength = 1.0;
+
+    /** 全库文档字符总数，随 index/remove 增减，用于 O(1) 计算平均文档长度 */
+    private final AtomicLong totalDocLength = new AtomicLong(0);
 
     /** 中文分词服务，基于 jieba 搜索引擎模式 */
     private final ChineseTokenizerService tokenizerService;
@@ -126,8 +151,24 @@ public class KeywordIndex {
      * @param text  文档文本内容
      */
     public void index(String docId, String text) {
+        index(docId, text, null);
+    }
+
+    /**
+     * 索引单个文档并记录检索元数据。
+     *
+     * @param docId 文档唯一标识
+     * @param text  文档文本内容
+     * @param meta  父块 ID 与标题路径，可为 null（旧数据无父块时）
+     */
+    public void index(String docId, String text, ChunkMeta meta) {
         // 存入文档，如果已存在则获取旧文本用于清理旧索引
         String oldText = docs.put(docId, text);
+        if (meta == null) {
+            chunkMetas.remove(docId);
+        } else {
+            chunkMetas.put(docId, meta);
+        }
         if (oldText != null) {
             // 覆盖更新：先移除旧索引
             removeFromIndex(docId, oldText);
@@ -143,11 +184,12 @@ public class KeywordIndex {
                     .put(docId, entry.getValue());
         }
 
-        // 重新计算平均文档长度
-        avgDocLength = docs.values().stream()
-                .mapToInt(String::length)
-                .average()
-                .orElse(1.0);
+        // 增量维护平均文档长度：覆盖更新先减旧文本长度，再加新文本长度，O(1) 完成
+        if (oldText != null) {
+            totalDocLength.addAndGet(-oldText.length());
+        }
+        totalDocLength.addAndGet(text.length());
+        avgDocLength = docs.isEmpty() ? 1.0 : (double) totalDocLength.get() / docs.size();
     }
 
     /**
@@ -182,12 +224,11 @@ public class KeywordIndex {
      */
     public void remove(String docId) {
         String text = docs.remove(docId);
+        chunkMetas.remove(docId);
         if (text != null) {
             removeFromIndex(docId, text);
-            avgDocLength = docs.values().stream()
-                    .mapToInt(String::length)
-                    .average()
-                    .orElse(1.0);
+            totalDocLength.addAndGet(-text.length());
+            avgDocLength = docs.isEmpty() ? 1.0 : (double) totalDocLength.get() / docs.size();
         }
     }
 
@@ -437,6 +478,16 @@ public class KeywordIndex {
     }
 
     /**
+     * 获取片段的检索元数据（父块 ID / 标题路径）。
+     *
+     * @param docId 文档 ID
+     * @return 元数据，未索引或无父块信息时返回 null
+     */
+    public ChunkMeta getChunkMeta(String docId) {
+        return chunkMetas.get(docId);
+    }
+
+    /**
      * <h3>获取已索引的文档总数</h3>
      *
      * @return 文档数量
@@ -454,6 +505,8 @@ public class KeywordIndex {
     public void clear() {
         docs.clear();
         invertedIndex.clear();
+        chunkMetas.clear();
+        totalDocLength.set(0);
         avgDocLength = 1.0;
     }
 

@@ -25,13 +25,6 @@ public class RewriteRequest {
     /** 按需改写策略 */
     private RewriteStrategyEnum strategy;
 
-    /** 会话ID（用于缓存Key） */
-    private String sessionId;
-
-    /** 是否绕过改写缓存（召回测试等调参场景使用），默认 false */
-    @Builder.Default
-    private Boolean bypassCache = false;
-
     /**
      * 是否强制开启改写：无视全局总开关 queryRewrite.enabled。
      * 仅召回测试等调参场景使用（enableRewrite=true 时置为 true），生产链路不传。

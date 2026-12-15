@@ -198,8 +198,7 @@ public class QueryRewriteService{
 
         if (llmQueryRewriter != null && llmQueryRewriter.isAvailable()) {
             List<String> historyTexts = extractHistoryTexts(history);
-            QueryRewriteResult llmResult = llmQueryRewriter.rewrite(
-                    currentQuery, historyTexts, Boolean.TRUE.equals(request.getBypassCache()));
+            QueryRewriteResult llmResult = llmQueryRewriter.rewrite(currentQuery, historyTexts);
             return enrichWithStrategy(llmResult, strategy, query);
         }
 

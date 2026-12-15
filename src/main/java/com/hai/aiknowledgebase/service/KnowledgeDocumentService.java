@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hai.aiknowledgebase.common.CustomDocument;
 import com.hai.aiknowledgebase.common.HashType;
+import com.hai.aiknowledgebase.common.KeywordIndex;
 import com.hai.aiknowledgebase.common.Role;
 import com.hai.aiknowledgebase.common.VectorStatus;
 import com.hai.aiknowledgebase.dto.*;
@@ -1412,7 +1413,8 @@ public class KnowledgeDocumentService {
 
                 // 禁用片段不进入 BM25 索引（向量仍保留，检索时由向量路径过滤）
                 if (chunk.getEnabled() == null || chunk.getEnabled()) {
-                    keywordIndex.index(bm25ChunkId(doc, chunk.getId()), text);
+                    keywordIndex.index(bm25ChunkId(doc, chunk.getId()), text,
+                            KeywordIndex.ChunkMeta.of(chunk.getParentChunkId(), chunk.getContextPrefix()));
                 }
 
                 chunk.setVectorStatus(VectorStatus.CHUNK_COMPLETED);
@@ -2178,7 +2180,8 @@ public class KnowledgeDocumentService {
             String bm25Id = bm25ChunkId(doc, chunkId);
             if (dto.getEnabled()) {
                 if (chunk.getText() != null && !chunk.getText().isBlank()) {
-                    keywordIndex.index(bm25Id, chunk.getText());
+                    keywordIndex.index(bm25Id, chunk.getText(),
+                            KeywordIndex.ChunkMeta.of(chunk.getParentChunkId(), chunk.getContextPrefix()));
                 }
             } else {
                 keywordIndex.remove(bm25Id);
@@ -2462,7 +2465,8 @@ public class KnowledgeDocumentService {
             String bm25Id = bm25ChunkId(doc, chunkId);
             keywordIndex.remove(bm25Id);
             if (chunk.getEnabled() == null || chunk.getEnabled()) {
-                keywordIndex.index(bm25Id, text);
+                keywordIndex.index(bm25Id, text,
+                        KeywordIndex.ChunkMeta.of(chunk.getParentChunkId(), chunk.getContextPrefix()));
             }
 
             chunk.setVectorStatus(VectorStatus.CHUNK_COMPLETED);

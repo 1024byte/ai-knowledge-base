@@ -10,6 +10,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.List;
 
@@ -88,13 +90,27 @@ public class DocumentHashService {
             entity.setDocumentId(docId);
             documentHashMapper.insert(entity);
 
-            documentHashCache.put(hashValue, "1");
             log.info("Saved hash: {} (type: {})", hashValue, hashType);
+            putAfterCommit(hashValue);
         } catch (DuplicateKeyException e) {
             // 唯一约束冲突，说明其他线程已经插入了
             log.warn("Hash {} already exists (concurrent insert), skip saving.", hashValue);
-        }finally {
-            // 无论插入成功还是失败，都更新缓存
+            putAfterCommit(hashValue);
+        }
+    }
+
+    /**
+     * 事务提交成功后再写入缓存，避免回滚后残留数据库中不存在的哈希。
+     */
+    private void putAfterCommit(String hashValue) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    documentHashCache.put(hashValue, "1");
+                }
+            });
+        } else {
             documentHashCache.put(hashValue, "1");
         }
     }

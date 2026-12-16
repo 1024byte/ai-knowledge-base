@@ -75,6 +75,14 @@ public class RecallTestRequest {
      */
     private Integer rerankMaxDocs;
 
+    /**
+     * 本次测试的精排候选数（实际送入 Cross-Encoder 的候选条数，按粗排顺序取前 N 条）。
+     * <p>留空 / ≤0 表示使用参数管理 rerank.candidateCount（默认 10），仅影响本次测试，不写库、不影响生产。</p>
+     * <p>该值直接决定精排后的结果条数：最终结果 = 精排候选按阈值过滤后取 topN，
+     * 若精排候选数 &lt; topN，最终结果会被钳制在精排候选数，达不到 topN。</p>
+     */
+    private Integer candidateCount;
+
     /** 最终返回数量，默认等于 topK；开启 Rerank 时在精排过滤后截取 */
     private Integer topN;
 
@@ -88,4 +96,11 @@ public class RecallTestRequest {
     /** 排除关键词列表，空 = 不过滤；与智慧问答生产链路的排除词过滤保持一致 */
     @Builder.Default
     private List<String> excludeKeywords = new ArrayList<>();
+
+    /**
+     * 是否返回父块视图：true 时按父块对最终结果分组，并附带同父块下未被召回的兄弟切片。
+     * <p>默认 false，评测链路不传该字段，避免额外的父块与兄弟切片查询开销。</p>
+     */
+    @Builder.Default
+    private Boolean includeParentView = false;
 }

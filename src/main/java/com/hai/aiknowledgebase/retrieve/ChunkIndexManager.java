@@ -80,7 +80,7 @@ public class ChunkIndexManager {
      *   <li>按 {@code metadata->>'document_id'} 分组，组内按 {@code embedding_id} 排序</li>
      *   <li>为每组内的 chunk 分配顺序索引（0, 1, 2...），
      *       重构 chunkId 格式为 {@code "sourceFileName_chunkIndex"}，
-     *       与 {@link VectorizationService} 入库时保持完全一致</li>
+     *       与知识库文档向量化入库时保持完全一致</li>
      *   <li>调用 {@link KeywordIndex#index} 逐条重建索引</li>
      * </ol>
      *

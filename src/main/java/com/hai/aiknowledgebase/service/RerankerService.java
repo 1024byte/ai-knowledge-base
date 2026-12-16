@@ -67,8 +67,11 @@ public class RerankerService implements Reranker {
     /** Rerank 超时时间兜底默认值（毫秒），运行时以参数 rerank.timeoutMs 为准 */
     private static final long DEFAULT_TIMEOUT_MS = 15000;
 
-    /** 单次 Rerank 最大文档数兜底默认值（防 OOM），运行时以参数 rerank.maxDocs 为准 */
-    private static final int DEFAULT_MAX_DOCS = 30;
+    /**
+     * 单次 Rerank 最大文档数的最后兜底值（防 OOM），运行时以参数 {@code rerank.maxDocs} 为准。
+     * 与 {@code sql/param_config.sql} 出厂默认值保持一致（15），不再单独维护 30 的"第二默认值"。
+     */
+    private static final int DEFAULT_MAX_DOCS = 15;
 
     /**
      * 送入精排前单条文本最大字符数的兜底默认值（字符维度，非 token），0 表示不截断。

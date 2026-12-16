@@ -1,17 +1,21 @@
 package com.hai.aiknowledgebase.service;
 
+import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.hai.aiknowledgebase.config.ThresholdsConfig;
 import com.hai.aiknowledgebase.dto.QueryRewriteResult;
 import com.hai.aiknowledgebase.dto.RecallTestRequest;
 import com.hai.aiknowledgebase.dto.RecallTestResponse;
+import com.hai.aiknowledgebase.dto.RetrievalLimits;
 import com.hai.aiknowledgebase.dto.RewriteRequest;
 import com.hai.aiknowledgebase.dto.RewriteStrategyEnum;
 import com.hai.aiknowledgebase.entity.KnowledgeBase;
 import com.hai.aiknowledgebase.entity.KnowledgeDocument;
 import com.hai.aiknowledgebase.entity.KnowledgeDocumentChunk;
+import com.hai.aiknowledgebase.entity.KnowledgeDocumentParentChunk;
 import com.hai.aiknowledgebase.mapper.KnowledgeBaseMapper;
 import com.hai.aiknowledgebase.mapper.KnowledgeDocumentChunkMapper;
 import com.hai.aiknowledgebase.mapper.KnowledgeDocumentMapper;
+import com.hai.aiknowledgebase.mapper.KnowledgeDocumentParentChunkMapper;
 import com.hai.aiknowledgebase.queryrewrite.QueryRewriteService;
 import com.hai.aiknowledgebase.retrieve.RankedResult;
 import com.hai.aiknowledgebase.retrieve.RerankedResult;
@@ -26,6 +30,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -55,6 +60,7 @@ public class RecallTestService {
     private final QueryRewriteService queryRewriteService;
     private final ChineseTokenizerService tokenizerService;
     private final KnowledgeDocumentChunkMapper chunkMapper;
+    private final KnowledgeDocumentParentChunkMapper parentChunkMapper;
     private final KnowledgeDocumentMapper documentMapper;
     private final KnowledgeBaseMapper kbMapper;
     private final ThresholdsConfig thresholdsConfig;
@@ -96,6 +102,8 @@ public class RecallTestService {
         String rerankStage = request.getRerankStage() == null ? "fuse_rerank" : request.getRerankStage();
         // 精排候选上限：0 表示不覆盖，使用参数管理 rerank.maxDocs
         int rerankMaxDocs = request.getRerankMaxDocs() == null ? 0 : request.getRerankMaxDocs();
+        // 精排候选数：0 表示不覆盖，使用参数管理 rerank.candidateCount（默认 10）
+        int candidateCount = request.getCandidateCount() == null ? 0 : request.getCandidateCount();
         double rerankThreshold = request.getRerankThreshold() == null
                 ? paramValueProvider.getDouble("rerank.minScore",
                         thresholdsConfig.getReranker().getMinScore())
@@ -181,7 +189,7 @@ public class RecallTestService {
             trace = retrievalCoordinator.retrieveWithTrace(
                     searchQuery, strategy, topK, threshold, bm25Threshold, kbIds, documentIds,
                     rrfK, enableRerank, rerankThreshold, excludeKeywords,
-                    candidateMultiplier, maxCandidates, topN, rerankStage, rerankMaxDocs);
+                    candidateMultiplier, maxCandidates, topN, rerankStage, rerankMaxDocs, candidateCount);
         }
 
         // 4. 数据补全：以片段主键为锚点反查 documentId / source / kbName
@@ -230,6 +238,19 @@ public class RecallTestService {
             finalItems = new ArrayList<>(finalItems.subList(0, Math.max(1, topN)));
         }
 
+        // 6. 漏斗生效值回显：让前端展示真实数值，并能定位结果条数被哪一道闸门限制
+        RetrievalLimits retrievalLimits =
+                buildRetrievalLimits(trace, enableRerank, topN, finalItems.size());
+
+        // 7. 父块视图（可选）：只由召回测试前端按需开启，评测链路不传该开关，避免额外查询
+        List<RecallTestResponse.ParentGroup> parentGroups = new ArrayList<>();
+        int parentViewUngrouped = 0;
+        if (Boolean.TRUE.equals(request.getIncludeParentView()) && !finalItems.isEmpty()) {
+            ParentView parentView = buildParentGroups(finalItems, context);
+            parentGroups = parentView.groups();
+            parentViewUngrouped = parentView.ungrouped();
+        }
+
         long totalMs = System.currentTimeMillis() - totalStart;
         int vectorSize = trace == null ? 0 : trace.getVector().size();
         int bm25Size = trace == null ? 0 : trace.getBm25().size();
@@ -263,6 +284,8 @@ public class RecallTestService {
                 .rerankMs(trace == null ? null : trace.getRerankMs())
                 .rerankApplied(rerankApplied)
                 .rerankMaxDocs(trace == null ? null : trace.getRerankMaxDocs())
+                .candidateCount(trace == null ? null : trace.getCandidateCount())
+                .retrievalLimits(retrievalLimits)
                 .scoreType(scoreType)
                 .tokens(tokens)
                 .results(RecallTestResponse.Results.builder()
@@ -272,6 +295,63 @@ public class RecallTestService {
                         .rerank(rerankItems)
                         .finalResults(finalItems)
                         .build())
+                .parentGroups(parentGroups)
+                .parentViewUngrouped(parentViewUngrouped)
+                .build();
+    }
+
+    /**
+     * 汇总「召回 → 精排 → 返回」漏斗的生效值，并定位最终条数被哪一道闸门限制。
+     *
+     * <p>判定顺序：召回不足 → 候选池/安全上限截断 → 精排阈值过滤；
+     * 仅在 {@code finalCount < topN} 时给出具体原因，达到目标时返回 {@code NONE}。</p>
+     */
+    private RetrievalLimits buildRetrievalLimits(RetrievalTrace trace, boolean enableRerank,
+                                                 int topN, int finalCount) {
+        if (trace == null) {
+            return RetrievalLimits.builder()
+                    .retrieveTopK(topN)
+                    .candidateCount(0)
+                    .maxDocs(0)
+                    .rerankInput(0)
+                    .rerankOutput(0)
+                    .topN(topN)
+                    .finalCount(finalCount)
+                    .truncatedBy(finalCount >= topN ? "NONE" : "RECALL")
+                    .build();
+        }
+        int retrieveTopK = trace.getRetrieveTopK();
+        int candidateCount = trace.getCandidateCount();
+        int maxDocs = trace.getRerankMaxDocs();
+        int candidateLimit = trace.getRerankCandidateLimit();
+        int rerankInput = enableRerank ? Math.min(retrieveTopK, candidateLimit) : 0;
+        int rerankOutput = enableRerank ? trace.getRerank().size() : 0;
+
+        String truncatedBy = "NONE";
+        if (finalCount < topN) {
+            if (!enableRerank) {
+                truncatedBy = "RECALL";
+            } else if (rerankInput < topN) {
+                if (candidateLimit < retrieveTopK) {
+                    // 候选池与安全上限取小后，判断实际生效的是哪一个
+                    truncatedBy = (maxDocs > 0 && (candidateCount <= 0 || maxDocs <= candidateCount))
+                            ? "MAX_DOCS" : "CANDIDATE_COUNT";
+                } else {
+                    truncatedBy = "RECALL";
+                }
+            } else {
+                truncatedBy = "THRESHOLD";
+            }
+        }
+        return RetrievalLimits.builder()
+                .retrieveTopK(retrieveTopK)
+                .candidateCount(candidateCount)
+                .maxDocs(maxDocs)
+                .rerankInput(rerankInput)
+                .rerankOutput(rerankOutput)
+                .topN(topN)
+                .finalCount(finalCount)
+                .truncatedBy(truncatedBy)
                 .build();
     }
 
@@ -317,12 +397,14 @@ public class RecallTestService {
     }
 
     private CompletionContext buildCompletionContext(Set<Long> chunkIds) {
-        // 片段 → 文档
+        // 片段 → 文档 / 片段实体（父块视图需要 parent_chunk_id，复用同一次查询）
         Map<Long, Long> chunkToDocument = new HashMap<>();
+        Map<Long, KnowledgeDocumentChunk> chunkMap = new HashMap<>();
         if (!chunkIds.isEmpty()) {
             for (KnowledgeDocumentChunk chunk : chunkMapper.selectBatchIds(chunkIds)) {
                 if (chunk != null) {
                     chunkToDocument.put(chunk.getId(), chunk.getDocumentId());
+                    chunkMap.put(chunk.getId(), chunk);
                 }
             }
         }
@@ -354,7 +436,7 @@ public class RecallTestService {
             }
         }
 
-        return new CompletionContext(chunkToDocument, documentMap, kbMap);
+        return new CompletionContext(chunkToDocument, chunkMap, documentMap, kbMap);
     }
 
     private void addChunkId(Set<Long> chunkIds, TextSegment segment) {
@@ -496,18 +578,121 @@ public class RecallTestService {
         return map;
     }
 
+    // ==================== 父块视图 ====================
+
+    /**
+     * 按父块对最终结果分组，并补齐同父块下未被召回的兄弟切片。
+     *
+     * <p>纯只读视图，不改变检索结果与指标口径：命中判定、分数、排名仍以子切片为准，
+     * 这里只是换个粒度让人能直接看出「漏了哪一块」。</p>
+     */
+    private ParentView buildParentGroups(List<RecallTestResponse.RecallResultItem> finalItems,
+                                         CompletionContext context) {
+        // 命中切片 → 父块，按最终结果排名顺序收集
+        Map<Long, List<Integer>> hitIndexByParent = new LinkedHashMap<>();
+        int ungrouped = 0;
+        for (int i = 0; i < finalItems.size(); i++) {
+            Long chunkId = finalItems.get(i).getChunkId();
+            KnowledgeDocumentChunk chunk = chunkId == null ? null : context.chunkMap.get(chunkId);
+            Long parentId = chunk == null ? null : chunk.getParentChunkId();
+            if (parentId == null) {
+                ungrouped++;
+                continue;
+            }
+            hitIndexByParent.computeIfAbsent(parentId, key -> new ArrayList<>()).add(i);
+        }
+        if (hitIndexByParent.isEmpty()) {
+            return new ParentView(new ArrayList<>(), ungrouped);
+        }
+
+        Map<Long, KnowledgeDocumentParentChunk> parentMap = new HashMap<>();
+        for (KnowledgeDocumentParentChunk parent : parentChunkMapper.selectBatchIds(hitIndexByParent.keySet())) {
+            if (parent != null) {
+                parentMap.put(parent.getId(), parent);
+            }
+        }
+
+        Map<Long, List<KnowledgeDocumentChunk>> childrenByParent = new HashMap<>();
+        for (KnowledgeDocumentChunk child : chunkMapper.selectList(
+                Wrappers.<KnowledgeDocumentChunk>lambdaQuery()
+                        .in(KnowledgeDocumentChunk::getParentChunkId, hitIndexByParent.keySet())
+                        .orderByAsc(KnowledgeDocumentChunk::getChunkIndex))) {
+            childrenByParent.computeIfAbsent(child.getParentChunkId(), key -> new ArrayList<>()).add(child);
+        }
+
+        List<RecallTestResponse.ParentGroup> groups = new ArrayList<>(hitIndexByParent.size());
+        for (Map.Entry<Long, List<Integer>> entry : hitIndexByParent.entrySet()) {
+            Long parentId = entry.getKey();
+            List<Integer> hitIndexes = entry.getValue();
+            RecallTestResponse.RecallResultItem first = finalItems.get(hitIndexes.get(0));
+            KnowledgeDocumentParentChunk parent = parentMap.get(parentId);
+            KnowledgeDocumentChunk firstChunk =
+                    first.getChunkId() == null ? null : context.chunkMap.get(first.getChunkId());
+
+            List<RecallTestResponse.ParentHitItem> hits = new ArrayList<>(hitIndexes.size());
+            Set<Long> hitChunkIds = new HashSet<>();
+            for (Integer index : hitIndexes) {
+                RecallTestResponse.RecallResultItem item = finalItems.get(index);
+                hitChunkIds.add(item.getChunkId());
+                hits.add(RecallTestResponse.ParentHitItem.builder()
+                        .chunkId(item.getChunkId())
+                        .content(item.getContent())
+                        .score(item.getScore())
+                        .rerankScore(item.getRerankScore())
+                        .finalRank(index + 1)
+                        .build());
+            }
+
+            List<RecallTestResponse.SiblingChunkItem> siblings = new ArrayList<>();
+            for (KnowledgeDocumentChunk child : childrenByParent.getOrDefault(parentId, List.of())) {
+                if (hitChunkIds.contains(child.getId())) {
+                    continue;
+                }
+                siblings.add(RecallTestResponse.SiblingChunkItem.builder()
+                        .chunkId(child.getId())
+                        .chunkIndex(child.getChunkIndex())
+                        .content(child.getText())
+                        .tokenCount(child.getTokenCount())
+                        .enabled(child.getEnabled() == null || child.getEnabled())
+                        .build());
+            }
+
+            groups.add(RecallTestResponse.ParentGroup.builder()
+                    .parentChunkId(parentId)
+                    .parentIndex(parent != null ? parent.getParentIndex() : null)
+                    .contextPrefix(parent != null ? parent.getContextPrefix()
+                            : (firstChunk != null ? firstChunk.getContextPrefix() : null))
+                    .tokenCount(parent != null ? parent.getTokenCount() : null)
+                    .documentId(first.getDocumentId())
+                    .source(first.getSource())
+                    .hitCount(hits.size())
+                    .siblingCount(siblings.size())
+                    .hits(hits)
+                    .siblings(siblings)
+                    .build());
+        }
+        return new ParentView(groups, ungrouped);
+    }
+
+    /** 父块视图构建结果 */
+    private record ParentView(List<RecallTestResponse.ParentGroup> groups, int ungrouped) {
+    }
+
     // ==================== 内部结构 ====================
 
-    /** 数据补全上下文：片段 → 文档 → 知识库 三级映射 */
+    /** 数据补全上下文：片段 → 文档 → 知识库 三级映射，附带片段实体供父块视图使用 */
     private static class CompletionContext {
         final Map<Long, Long> chunkToDocument;
+        final Map<Long, KnowledgeDocumentChunk> chunkMap;
         final Map<Long, KnowledgeDocument> documentMap;
         final Map<Long, KnowledgeBase> kbMap;
 
         CompletionContext(Map<Long, Long> chunkToDocument,
+                          Map<Long, KnowledgeDocumentChunk> chunkMap,
                           Map<Long, KnowledgeDocument> documentMap,
                           Map<Long, KnowledgeBase> kbMap) {
             this.chunkToDocument = chunkToDocument;
+            this.chunkMap = chunkMap;
             this.documentMap = documentMap;
             this.kbMap = kbMap;
         }

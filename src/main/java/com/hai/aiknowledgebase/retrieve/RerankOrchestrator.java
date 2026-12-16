@@ -63,7 +63,7 @@ public class RerankOrchestrator {
     /**
      * <h3>Cross-Encoder 精排（支持按作用域覆盖候选上限与超时）</h3>
      *
-     * @param maxDocs   单次精排最大候选数，≤0 时使用 yml 兜底配置
+     * @param maxDocs   单次精排最大候选数，≤0 时使用内置兜底值（与参数管理 rerank.maxDocs 默认一致）
      * @param timeoutMs 单次精排超时时间（毫秒），≤0 时使用 yml 兜底配置
      */
     public List<RankedResult> rerank(String query, List<RankedResult> candidates,

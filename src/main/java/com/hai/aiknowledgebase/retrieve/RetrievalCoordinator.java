@@ -124,9 +124,9 @@ public class RetrievalCoordinator {
         // 动态参数全部按全局作用域读取（param 优先，yml/硬编码兜底）
         boolean rerankEnabled = paramValueProvider.getBoolean(
                 "rerank.enabled", reranker.isEnabled());
-        // 精排候选上限与超时：参数管理可热更，yml 兜底
+        // 精排候选上限与超时：参数管理可热更；参数缺失时用内置常数兜底，不再读取实现类/yml 默认值
         int rerankMaxDocs = paramValueProvider.getInt(
-                "rerank.maxDocs", reranker.getMaxDocs());
+                "rerank.maxDocs", DEFAULT_RERANK_MAX_DOCS);
         long rerankTimeoutMs = paramValueProvider.getInt(
                 "rerank.timeoutMs", (int) reranker.getTimeoutMs());
         log.info("开始检索，用户查询: {} | topK: {} | minScore: {} | 扩展词: {} | 排除词: {} | kbIds: {} | rerankEnabled: {} | rerankMaxDocs: {} | rerankTimeoutMs: {}",
@@ -165,7 +165,7 @@ public class RetrievalCoordinator {
         double rerankMinScore = paramValueProvider.getDouble(
                 "rerank.minScore", reranker.getMinScore());
         int rerankMaxDocs = paramValueProvider.getInt(
-                "rerank.maxDocs", reranker.getMaxDocs());
+                "rerank.maxDocs", DEFAULT_RERANK_MAX_DOCS);
         int rerankCandidateCount = paramValueProvider.getInt("rerank.candidateCount", 0);
         long rerankTimeoutMs = paramValueProvider.getInt(
                 "rerank.timeoutMs", (int) reranker.getTimeoutMs());
@@ -213,6 +213,15 @@ public class RetrievalCoordinator {
                 .map(r -> String.format("%.4f", r.getScore()))
                 .collect(Collectors.joining(", "));
     }
+
+    /**
+     * 精排候选上限的最后兜底值：仅当参数管理里不存在 {@code rerank.maxDocs} 时使用。
+     *
+     * <p>与 {@code sql/param_config.sql} 的出厂默认值保持一致（15）。
+     * 已不再从 yml 或 {@link com.hai.aiknowledgebase.model.Reranker#getMaxDocs()} 读取兜底，
+     * 避免出现「参数管理 15、代码 30」这种双默认值互相矛盾的情况。</p>
+     */
+    private static final int DEFAULT_RERANK_MAX_DOCS = 15;
 
     /**
      * 计算实际送入精排的候选上限：{@code rerank.candidateCount} 与 {@code rerank.maxDocs} 取小。
@@ -554,6 +563,7 @@ public class RetrievalCoordinator {
      * @param topN                最终返回数量（开启 Rerank 时在精排过滤后截取）
      * @param rerankStage         Rerank 挂载阶段：fuse_rerank（默认）/ rerank_fuse（实验）
      * @param rerankMaxDocsOverride 本次测试的精排候选上限覆盖（≤0 表示使用参数管理 rerank.maxDocs）
+     * @param candidateCountOverride 本次测试的精排候选数覆盖（≤0 表示使用参数管理 rerank.candidateCount）
      */
     public RetrievalTrace retrieveWithTrace(String query, String strategy, int topK,
                                             double vectorThreshold, double bm25Threshold,
@@ -561,7 +571,8 @@ public class RetrievalCoordinator {
                                             int rrfK, boolean enableRerank, double rerankThreshold,
                                             List<String> excludeKeywords,
                                             int candidateMultiplier, int maxCandidates, int topN,
-                                            String rerankStage, int rerankMaxDocsOverride) {
+                                            String rerankStage, int rerankMaxDocsOverride,
+                                            int candidateCountOverride) {
         boolean needVector = !"bm25".equals(strategy);
         boolean needBm25 = !"vector".equals(strategy);
         // 候选池：开启 Rerank 时先扩大召回，精排后再截取 topN；未开启时保持原 topK 行为
@@ -570,12 +581,16 @@ public class RetrievalCoordinator {
                 : topK;
         // rerank_fuse：两路各自精排后再 RRF（仅 hybrid 实验模式，默认 fuse_rerank）
         boolean rerankFuse = enableRerank && needVector && needBm25 && "rerank_fuse".equals(rerankStage);
-        // 动态参数全部按全局作用域读取；rerankMaxDocs 支持请求级覆盖（仅召回测试）
-        // 精排候选上限与超时：请求覆盖 > 全局参数 > yml 兜底
+        // 动态参数全部按全局作用域读取；rerankMaxDocs / candidateCount 支持请求级覆盖（仅召回测试）
+        // 精排候选上限与超时：请求覆盖 > 全局参数 > 内置常数兜底
         int rerankMaxDocs = rerankMaxDocsOverride > 0
                 ? rerankMaxDocsOverride
-                : paramValueProvider.getInt("rerank.maxDocs", reranker.getMaxDocs());
-        int rerankCandidateCount = paramValueProvider.getInt("rerank.candidateCount", 0);
+                : paramValueProvider.getInt("rerank.maxDocs", DEFAULT_RERANK_MAX_DOCS);
+        int rerankCandidateCount = candidateCountOverride > 0
+                ? candidateCountOverride
+                : paramValueProvider.getInt("rerank.candidateCount", 0);
+        // 生效的精排候选上限：候选池与安全上限取小（候选池 ≤0 时仅看安全上限）
+        int rerankCandidateLimit = resolveRerankCandidateLimit(rerankCandidateCount, rerankMaxDocs);
         long rerankTimeoutMs = paramValueProvider.getInt(
                 "rerank.timeoutMs", (int) reranker.getTimeoutMs());
 
@@ -637,7 +652,7 @@ public class RetrievalCoordinator {
                     rerankOrchestrator.filterByExcludeKeywords(vector, excludeKeywords);
             List<RankedResult> bm25Candidates =
                     rerankOrchestrator.filterByExcludeKeywords(bm25, excludeKeywords);
-            int candidateLimit = resolveRerankCandidateLimit(rerankCandidateCount, rerankMaxDocs);
+            int candidateLimit = rerankCandidateLimit;
             vectorCandidates = limitRerankCandidates(vectorCandidates, candidateLimit, "rerank_fuse-向量路");
             bm25Candidates = limitRerankCandidates(bm25Candidates, candidateLimit, "rerank_fuse-BM25路");
             List<RankedResult> vectorReranked = traceRerankToRanked(
@@ -662,8 +677,7 @@ public class RetrievalCoordinator {
             } else {
                 rerankInput = bm25;
             }
-            rerankInput = limitRerankCandidates(rerankInput,
-                    resolveRerankCandidateLimit(rerankCandidateCount, rerankMaxDocs), "召回测试");
+            rerankInput = limitRerankCandidates(rerankInput, rerankCandidateLimit, "召回测试");
             long start = System.currentTimeMillis();
             rerank = traceRerank(query, rerankInput, rerankThreshold,
                     rerankMaxDocs, rerankTimeoutMs);
@@ -677,7 +691,8 @@ public class RetrievalCoordinator {
         }
 
         return new RetrievalTrace(vector, bm25, fusion, rerank, vectorMs, bm25Ms, rerankMs,
-                rawBm25Count, rerankApplied, rerankMaxDocs);
+                rawBm25Count, rerankApplied, rerankMaxDocs, rerankCandidateCount,
+                retrieveTopK, rerankCandidateLimit);
     }
 
     private List<RankedResult> traceVectorRetrieve(String query, int topK, Set<Long> kbIds,

@@ -22,15 +22,22 @@ public class RetrievalTrace {
     private final int rawBm25Count;
     /** 本次是否实际执行了 Rerank 精排（候选非空且精排成功） */
     private final boolean rerankApplied;
-    /** 本次实际生效的精排候选上限（请求覆盖 > 参数管理 > yml） */
+    /** 本次实际生效的精排候选上限（请求覆盖 > 参数管理 > 内置默认 15） */
     private final int rerankMaxDocs;
+    /** 本次实际生效的精排候选数（请求覆盖 > 参数管理 > 0=不限制） */
+    private final int candidateCount;
+    /** 本次每路召回条数（召回闸门：topK × 候选池倍数后受候选池上限约束） */
+    private final int retrieveTopK;
+    /** 本次实际生效的送入精排上限 = min(candidateCount(>0 时), rerankMaxDocs) */
+    private final int rerankCandidateLimit;
 
     public RetrievalTrace(List<RankedResult> vector,
                           List<RankedResult> bm25,
                           List<RankedResult> fusion,
                           List<RerankedResult> rerank,
                           Long vectorMs, Long bm25Ms, Long rerankMs,
-                          int rawBm25Count, boolean rerankApplied, int rerankMaxDocs) {
+                          int rawBm25Count, boolean rerankApplied, int rerankMaxDocs,
+                          int candidateCount, int retrieveTopK, int rerankCandidateLimit) {
         this.vector = vector;
         this.bm25 = bm25;
         this.fusion = fusion;
@@ -41,6 +48,9 @@ public class RetrievalTrace {
         this.rawBm25Count = rawBm25Count;
         this.rerankApplied = rerankApplied;
         this.rerankMaxDocs = rerankMaxDocs;
+        this.candidateCount = candidateCount;
+        this.retrieveTopK = retrieveTopK;
+        this.rerankCandidateLimit = rerankCandidateLimit;
     }
 
     public List<RankedResult> getVector() { return vector; }
@@ -53,4 +63,7 @@ public class RetrievalTrace {
     public int getRawBm25Count() { return rawBm25Count; }
     public boolean isRerankApplied() { return rerankApplied; }
     public int getRerankMaxDocs() { return rerankMaxDocs; }
+    public int getCandidateCount() { return candidateCount; }
+    public int getRetrieveTopK() { return retrieveTopK; }
+    public int getRerankCandidateLimit() { return rerankCandidateLimit; }
 }

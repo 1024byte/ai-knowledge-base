@@ -87,6 +87,12 @@ public class RecallTestResponse {
     /** 本次实际生效的精排候选上限（请求覆盖 > 参数管理 > yml） */
     private Integer rerankMaxDocs;
 
+    /** 本次实际生效的精排候选数（请求覆盖 > 参数管理 > 0=不限制）；开启 Rerank 时决定结果条数上限 */
+    private Integer candidateCount;
+
+    /** 漏斗生效值回显：召回 / 候选池 / 安全上限 / 送入精排 / 精排输出 / topN / 最终条数 / 被哪道闸门截断 */
+    private RetrievalLimits retrievalLimits;
+
     /** 本次实际生效的分数口径：cosine / bm25_normalized / rrf / rerank_logits */
     private String scoreType;
 
@@ -95,6 +101,14 @@ public class RecallTestResponse {
 
     /** 三路召回结果 */
     private Results results;
+
+    /** 父块视图：按父块把最终结果分组，仅 includeParentView=true 时有值 */
+    @Builder.Default
+    private List<ParentGroup> parentGroups = new ArrayList<>();
+
+    /** 未归属任何父块的命中切片数，仅父块视图开启时有意义 */
+    @Builder.Default
+    private Integer parentViewUngrouped = 0;
 
     @Data
     @Builder
@@ -165,5 +179,94 @@ public class RecallTestResponse {
 
         /** 精排排名（Rerank 后排名，1-based） */
         private Integer rerankRank;
+    }
+
+    /**
+     * 父块分组：命中切片按所属父块聚合，并列出同父块下未被召回的兄弟切片。
+     * <p>用于回答「答案是否被切散在相邻片段里、只召回了其中一块」。</p>
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class ParentGroup {
+
+        /** 父块主键 */
+        private Long parentChunkId;
+
+        /** 父块在文档内的序号（从 0 开始），父块记录缺失时为 null */
+        private Integer parentIndex;
+
+        /** 父块标题路径，如 "第一章 > 1.1 概述" */
+        private String contextPrefix;
+
+        /** 父块 Token 估算值，父块记录缺失时为 null */
+        private Integer tokenCount;
+
+        /** 所属文档 ID */
+        private Long documentId;
+
+        /** 来源文档名（含扩展名） */
+        private String source;
+
+        /** 该父块被召回的切片数 */
+        private Integer hitCount;
+
+        /** 该父块下未被召回的兄弟切片数 */
+        private Integer siblingCount;
+
+        /** 命中的切片，按最终结果排名升序 */
+        @Builder.Default
+        private List<ParentHitItem> hits = new ArrayList<>();
+
+        /** 未被召回的兄弟切片，按片段序号升序 */
+        @Builder.Default
+        private List<SiblingChunkItem> siblings = new ArrayList<>();
+    }
+
+    /** 父块视图中的命中切片 */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class ParentHitItem {
+
+        /** 片段 ID */
+        private Long chunkId;
+
+        /** 片段文本内容 */
+        private String content;
+
+        /** 该项在最终结果中的得分（口径同 scoreType） */
+        private Double score;
+
+        /** 精排得分，未执行精排时为 null */
+        private Double rerankScore;
+
+        /** 在最终结果中的排名（1-based） */
+        private Integer finalRank;
+    }
+
+    /** 父块视图中未被召回的兄弟切片 */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class SiblingChunkItem {
+
+        /** 片段 ID */
+        private Long chunkId;
+
+        /** 片段序号（从 0 开始） */
+        private Integer chunkIndex;
+
+        /** 片段文本内容 */
+        private String content;
+
+        /** Token 估算值 */
+        private Integer tokenCount;
+
+        /** 是否启用：false 表示该片段被人工停用，本身不参与检索 */
+        private Boolean enabled;
     }
 }

@@ -62,6 +62,7 @@ public class ParamService {
     public static final String ACTION_APPLY = "APPLY";
     public static final String ACTION_ROLLBACK = "ROLLBACK";
     public static final String ACTION_RESET = "RESET";
+    public static final String ACTION_UPDATE_DESC = "UPDATE_DESC";
 
     private final ParamMetadataMapper paramMetadataMapper;
     private final ParamConfigMapper paramConfigMapper;
@@ -339,6 +340,29 @@ public class ParamService {
 
         evictAfterChange(kbId);
         log.info("重置参数: kbId={}, 清除 {} 条配置", kbId, configs.size());
+    }
+
+    // ==================== 更新描述 ====================
+
+    /**
+     * <h3>更新参数描述（需全局管理员）</h3>
+     *
+     * <p>仅修改 {@code param_metadata.description} 文案，不影响参数值与生产检索行为。
+     * 描述为全局元数据，{@code list} 实时读取、无需缓存失效；写一条 UPDATE_DESC 历史用于审计。</p>
+     */
+    @Transactional
+    public void updateDescription(String paramKey, String description) {
+        Long userId = requireLogin();
+        requireAdminForScope(userId, null);
+        ParamMetadata meta = requireMetadata(paramKey);
+
+        String oldDesc = meta.getDescription();
+        String newDesc = description.trim();
+        meta.setDescription(newDesc);
+        paramMetadataMapper.updateById(meta);
+
+        writeHistory(paramKey, SCOPE_GLOBAL, null, oldDesc, newDesc, ACTION_UPDATE_DESC, userId);
+        log.info("更新参数描述: key={}, {} -> {}", paramKey, oldDesc, newDesc);
     }
 
     // ==================== 内部工具 ====================

@@ -29,5 +29,7 @@ public class EvalRunCreateRequest {
     private Integer maxCandidates;
     private Integer topN;
     private Boolean enableRewrite;
+    /** 是否启用生成层评测：检索后调用 LLM 生成答案并计算答案覆盖率 */
+    private Boolean enableAnswerGeneration;
     private List<String> excludeKeywords = new ArrayList<>();
 }

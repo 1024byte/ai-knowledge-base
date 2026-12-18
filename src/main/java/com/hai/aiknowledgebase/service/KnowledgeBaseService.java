@@ -38,13 +38,14 @@ import java.util.stream.Collectors;
  * <p>{@code knowledge_base} 与 {@code knowledge_base_config} 是一对一关系，
  * 创建和更新时需在同一个事务中操作两张表。</p>
  *
- * <h3>逻辑删除</h3>
- * <p>删除操作使用 MyBatis-Plus 的 {@code @TableLogic}，仅标记 {@code is_deleted=1}，
- * 查询时自动过滤已删除记录。</p>
+ * <h3>删除语义</h3>
+ * <p>删除为物理删除：知识库及其文档、切片、父块、向量、会话、成员、评测数据、
+ * 高级配置在同一事务内全部清理，删除后不可恢复。因此不需要 {@code is_deleted}
+ * 之类的软删标记，也不存在「已删除记录仍需过滤」的查询负担。</p>
  *
  * <h3>名称唯一性</h3>
- * <p>数据库层面有部分唯一索引 {@code uk_kb_name}（WHERE is_deleted=0），
- * 确保未删除的知识库名称唯一。</p>
+ * <p>数据库层面通过唯一索引 {@code uk_kb_name} 确保知识库名称全局唯一
+ * （物理删除后可直接复用名称，无需部分索引）。</p>
  */
 @Slf4j
 @Service
@@ -56,6 +57,7 @@ public class KnowledgeBaseService {
     private final KbMemberMapper kbMemberMapper;
     private final KbPermissionService kbPermissionService;
     private final ChatHistoryMapper chatHistoryMapper;
+    private final EvalDatasetService evalDatasetService;
 
     /** 文档级联清理服务（@Lazy 打破与 KnowledgeDocumentService 的循环依赖） */
     @Lazy
@@ -222,7 +224,7 @@ public class KnowledgeBaseService {
      * <h3>根据 ID 获取知识库实体</h3>
      *
      * <p>直接返回 {@link KnowledgeBase} 实体，供内部服务调用（非 VO 场景）。
-     * 不存在的知识库或已逻辑删除的均返回 {@code null}。</p>
+     * 不存在的知识库返回 {@code null}。</p>
      *
      * @param id 知识库 ID
      * @return 知识库实体，不存在时返回 {@code null}
@@ -387,20 +389,20 @@ public class KnowledgeBaseService {
     // ======================== 删除 ========================
 
     /**
-     * <h3>逻辑删除知识库（S8：级联清理关联数据）</h3>
+     * <h3>物理删除知识库（级联清理全部关联数据）</h3>
      *
-     * <p>使用 MyBatis-Plus 逻辑删除，自动设置 {@code is_deleted=1}。</p>
-     *
-     * <p>在同一个事务中级联清理以下关联数据（数据库操作原子性，失败整体回滚）：</p>
+     * <p>在同一个事务中级联清理以下关联数据（失败整体回滚）：</p>
      * <ol>
-     *   <li>文档及派生资源（切片、向量、BM25 索引、文件、哈希）—— 文档逻辑删除，其余物理删除</li>
+     *   <li>文档及派生资源（切片、父块、向量、BM25 索引、文件、哈希）—— 全部物理删除</li>
      *   <li>会话历史（{@code chat_history}）—— 物理删除</li>
      *   <li>成员关系（{@code kb_members}）—— 物理删除</li>
+     *   <li>评测数据（评测集、Case、运行记录、基线、生成任务）—— 物理删除</li>
+     *   <li>知识库高级配置（{@code knowledge_base_config}）—— 物理删除</li>
      * </ol>
-     * <p>{@code knowledge_base_config} 记录不会被删除（保留历史配置）。</p>
+     * <p>删除后数据不可恢复，主记录最后删除，避免中途失败留下「知识库还在但数据已空」的状态。</p>
      *
      * @param id 知识库 ID
-     * @throws BusinessException 知识库不存在或已删除时抛出
+     * @throws BusinessException 知识库不存在时抛出
      */
     @Transactional
     public void delete(Long id) {
@@ -425,9 +427,16 @@ public class KnowledgeBaseService {
                 new LambdaQueryWrapper<KbMember>().eq(KbMember::getKbId, id));
         log.info("级联删除成员关系: kbId={}, count={}", id, memberDeleted);
 
-        // 4. 最后逻辑删除主表
+        // 4. 清理该知识库下的评测数据（评测集 / Case / 运行 / 基线 / 生成任务）
+        evalDatasetService.purgeByKbId(id);
+
+        // 5. 清理知识库高级配置
+        knowledgeBaseConfigMapper.delete(
+                new LambdaQueryWrapper<KnowledgeBaseConfig>().eq(KnowledgeBaseConfig::getKbId, id));
+
+        // 6. 最后物理删除主表
         knowledgeBaseMapper.deleteById(id);
-        log.info("知识库已逻辑删除: id={}, name={}", id, kb.getName());
+        log.info("知识库已删除: id={}, name={}", id, kb.getName());
     }
 
     // ======================== 状态切换 ========================

@@ -61,6 +61,9 @@ public class EvalRunConfig {
     /** 是否启用查询改写（前端已展开为布尔，后端不做"跟随"语义） */
     private Boolean enableRewrite;
 
+    /** 是否启用生成层评测：检索后调用 LLM 生成答案并计算答案覆盖率 */
+    private Boolean enableAnswerGeneration;
+
     /** 排除关键词 */
     @Builder.Default
     private List<String> excludeKeywords = new ArrayList<>();

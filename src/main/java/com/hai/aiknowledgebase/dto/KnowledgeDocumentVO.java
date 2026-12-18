@@ -44,7 +44,4 @@ public class KnowledgeDocumentVO {
     private Long createdBy;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
-
-    /** 逻辑删除标记：0-正常, 1-已删除 */
-    private Integer isDeleted;
 }

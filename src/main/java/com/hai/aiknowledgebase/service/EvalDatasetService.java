@@ -8,18 +8,22 @@ import com.hai.aiknowledgebase.common.Role;
 import com.hai.aiknowledgebase.dto.eval.EvalCaseRequest;
 import com.hai.aiknowledgebase.dto.eval.EvalCaseVO;
 import com.hai.aiknowledgebase.dto.eval.EvalDatasetVO;
+import com.hai.aiknowledgebase.entity.EvalBaseline;
 import com.hai.aiknowledgebase.entity.EvalCase;
 import com.hai.aiknowledgebase.entity.EvalDataset;
 import com.hai.aiknowledgebase.entity.EvalGenerateTask;
 import com.hai.aiknowledgebase.entity.EvalRun;
+import com.hai.aiknowledgebase.entity.EvalRunCase;
 import com.hai.aiknowledgebase.entity.KnowledgeBase;
 import com.hai.aiknowledgebase.entity.KnowledgeDocument;
 import com.hai.aiknowledgebase.entity.KnowledgeDocumentChunk;
 import com.hai.aiknowledgebase.entity.User;
 import com.hai.aiknowledgebase.exception.BusinessException;
+import com.hai.aiknowledgebase.mapper.EvalBaselineMapper;
 import com.hai.aiknowledgebase.mapper.EvalCaseMapper;
 import com.hai.aiknowledgebase.mapper.EvalDatasetMapper;
 import com.hai.aiknowledgebase.mapper.EvalGenerateTaskMapper;
+import com.hai.aiknowledgebase.mapper.EvalRunCaseMapper;
 import com.hai.aiknowledgebase.mapper.EvalRunMapper;
 import com.hai.aiknowledgebase.mapper.KnowledgeBaseMapper;
 import com.hai.aiknowledgebase.mapper.KnowledgeDocumentChunkMapper;
@@ -63,6 +67,8 @@ public class EvalDatasetService {
     private final EvalDatasetMapper datasetMapper;
     private final EvalCaseMapper caseMapper;
     private final EvalRunMapper runMapper;
+    private final EvalRunCaseMapper runCaseMapper;
+    private final EvalBaselineMapper baselineMapper;
     private final EvalGenerateTaskMapper generateTaskMapper;
     private final KnowledgeDocumentMapper documentMapper;
     private final KnowledgeDocumentChunkMapper chunkMapper;
@@ -174,6 +180,43 @@ public class EvalDatasetService {
         datasetMapper.updateById(dataset);
     }
 
+    /**
+     * 物理清理指定知识库下的全部评测数据（知识库删除时级联调用）。
+     *
+     * <p>评测各表之间只有逻辑关联、没有外键，因此按「运行 Case → 基线 → 运行记录 →
+     * Case → 生成任务 → 评测集」的顺序逐表物理删除，避免留下指向已删除知识库的孤儿数据。</p>
+     *
+     * @param kbId 知识库 ID
+     */
+    @Transactional
+    public void purgeByKbId(Long kbId) {
+        List<Long> datasetIds = datasetMapper.selectList(new LambdaQueryWrapper<EvalDataset>()
+                        .eq(EvalDataset::getKbId, kbId))
+                .stream().map(EvalDataset::getId).collect(Collectors.toList());
+        List<Long> runIds = runMapper.selectList(new LambdaQueryWrapper<EvalRun>()
+                        .eq(EvalRun::getKbId, kbId))
+                .stream().map(EvalRun::getId).collect(Collectors.toList());
+
+        if (!runIds.isEmpty()) {
+            runCaseMapper.delete(new LambdaQueryWrapper<EvalRunCase>()
+                    .in(EvalRunCase::getRunId, runIds));
+        }
+        if (!datasetIds.isEmpty()) {
+            baselineMapper.delete(new LambdaQueryWrapper<EvalBaseline>()
+                    .in(EvalBaseline::getDatasetId, datasetIds));
+            generateTaskMapper.delete(new LambdaQueryWrapper<EvalGenerateTask>()
+                    .in(EvalGenerateTask::getDatasetId, datasetIds));
+            caseMapper.delete(new LambdaQueryWrapper<EvalCase>()
+                    .in(EvalCase::getDatasetId, datasetIds));
+            datasetMapper.deleteBatchIds(datasetIds);
+        }
+        if (!runIds.isEmpty()) {
+            runMapper.deleteBatchIds(runIds);
+        }
+        log.info("已物理清理知识库评测数据: kbId={}, datasetCount={}, runCount={}",
+                kbId, datasetIds.size(), runIds.size());
+    }
+
     // ==================== Case ====================
 
     public List<EvalCaseVO> listCaseVOs(Long datasetId) {
@@ -200,6 +243,7 @@ public class EvalDatasetService {
                 .query(request.getQuery().trim())
                 .relevantDocumentIds(request.getRelevantDocumentIds())
                 .relevantChunkIds(normalizeIds(request.getRelevantChunkIds()))
+                .referenceAnswer(request.getReferenceAnswer())
                 .tags(request.getTags() == null ? List.of() : request.getTags())
                 .sortOrder(request.getSortOrder() == null ? 0 : request.getSortOrder())
                 .createdAt(LocalDateTime.now())
@@ -229,6 +273,7 @@ public class EvalDatasetService {
                         .query(request.getQuery().trim())
                         .relevantDocumentIds(request.getRelevantDocumentIds())
                         .relevantChunkIds(normalizeIds(request.getRelevantChunkIds()))
+                        .referenceAnswer(request.getReferenceAnswer())
                         .tags(request.getTags() == null ? List.of() : request.getTags())
                         .sortOrder(request.getSortOrder() == null ? 0 : request.getSortOrder())
                         .createdAt(LocalDateTime.now())
@@ -267,6 +312,9 @@ public class EvalDatasetService {
         if (request.getRelevantChunkIds() != null) {
             validateChunkIds(evalCase.getRelevantDocumentIds(), request.getRelevantChunkIds());
             evalCase.setRelevantChunkIds(normalizeIds(request.getRelevantChunkIds()));
+        }
+        if (request.getReferenceAnswer() != null) {
+            evalCase.setReferenceAnswer(request.getReferenceAnswer());
         }
         if (request.getTags() != null) {
             evalCase.setTags(request.getTags());
@@ -545,8 +593,7 @@ public class EvalDatasetService {
                 }
                 List<KnowledgeDocument> matched = documentMapper.selectList(new LambdaQueryWrapper<KnowledgeDocument>()
                         .eq(KnowledgeDocument::getKbId, dataset.getKbId())
-                        .eq(KnowledgeDocument::getFileName, fileName.trim())
-                        .eq(KnowledgeDocument::getIsDeleted, 0));
+                        .eq(KnowledgeDocument::getFileName, fileName.trim()));
                 if (matched.isEmpty()) {
                     throw new BusinessException(400, "未找到文档: " + fileName);
                 } else {
@@ -620,10 +667,9 @@ public class EvalDatasetService {
         long valid = docs.stream()
                 .filter(Objects::nonNull)
                 .filter(d -> Objects.equals(d.getKbId(), dataset.getKbId()))
-                .filter(d -> d.getIsDeleted() == null || d.getIsDeleted() == 0)
                 .count();
         if (valid != relevantDocumentIds.size()) {
-            throw new BusinessException(400, "参数校验失败：相关文档必须属于该评测集知识库且未删除");
+            throw new BusinessException(400, "参数校验失败：相关文档必须属于该评测集知识库且未被删除");
         }
     }
 
@@ -712,6 +758,7 @@ public class EvalDatasetService {
                 .query(evalCase.getQuery())
                 .relevantDocumentIds(evalCase.getRelevantDocumentIds())
                 .relevantChunkIds(evalCase.getRelevantChunkIds())
+                .referenceAnswer(evalCase.getReferenceAnswer())
                 .relevantDocuments(briefs)
                 .tags(evalCase.getTags())
                 .sortOrder(evalCase.getSortOrder())

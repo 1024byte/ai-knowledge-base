@@ -70,13 +70,15 @@ public class RecallTestRequest {
     private Integer maxCandidates = 100;
 
     /**
-     * 本次测试的精排候选上限，范围 1~300。
+     * 本次测试的精排候选上限，范围 1~25。
      * 留空表示使用参数管理 rerank.maxDocs（全局/KB），仅影响本次测试，不写库、不影响生产。
+     * <p>上限 25：本地 ONNX 精排调大易 OOM 且明显变慢；云端魔力方舟 ≤25 为免费档，
+     * 阿里云百炼按送入量计费。</p>
      */
     private Integer rerankMaxDocs;
 
     /**
-     * 本次测试的精排候选数（实际送入 Cross-Encoder 的候选条数，按粗排顺序取前 N 条）。
+     * 本次测试的精排候选数（实际送入 Cross-Encoder 的候选条数，按粗排顺序取前 N 条），范围 0~25。
      * <p>留空 / ≤0 表示使用参数管理 rerank.candidateCount（默认 10），仅影响本次测试，不写库、不影响生产。</p>
      * <p>该值直接决定精排后的结果条数：最终结果 = 精排候选按阈值过滤后取 topN，
      * 若精排候选数 &lt; topN，最终结果会被钳制在精排候选数，达不到 topN。</p>

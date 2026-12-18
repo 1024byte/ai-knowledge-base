@@ -1,0 +1,321 @@
+package com.hai.aiknowledgebase.service;
+
+import com.hai.aiknowledgebase.entity.TokenUsageLog;
+import com.hai.aiknowledgebase.model.ChatModelProvider;
+import com.hai.aiknowledgebase.model.ModelBizType;
+import com.hai.aiknowledgebase.model.ModelProfile;
+import com.hai.aiknowledgebase.model.ModelProviderType;
+import com.hai.aiknowledgebase.retrieve.AutoMergeService;
+import com.hai.aiknowledgebase.retrieve.AutoMergeService.PromptUnit;
+import dev.langchain4j.data.message.ChatMessage;
+import dev.langchain4j.data.message.SystemMessage;
+import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.data.segment.TextSegment;
+import dev.langchain4j.model.TokenCountEstimator;
+import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.model.chat.response.ChatResponse;
+import dev.langchain4j.model.output.TokenUsage;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Component;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 评测答案生成器：在检索结果基础上，复用生产链路的父块合并与 Prompt 模板，
+ * 调用 LLM 生成答案，并计算答案对标准答案的句子级覆盖率。
+ *
+ * <p>该组件仅用于评测链路，不影响生产问答。</p>
+ */
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class EvalAnswerGenerator {
+
+    private static final String DEFAULT_SYSTEM_PROMPT = """
+            你是一个严格基于文档的问答助手。请根据下方【参考资料】回答【问题】。
+
+            ## 核心规则
+            1. **仅依据参考资料作答**：每一个结论、数据、事实都必须能在参考资料中找到原文依据
+            2. **禁止使用外部知识**：不得引入参考资料中没有的专业知识、常识推断或主观判断
+            3. **禁止编造**：如果参考资料不包含某条信息，直接说"文档未提及"，不要猜测或推理补充
+            4. **必须内联标注引用编号**：参考资料中每个片段都有编号，格式为 [n]（如 [1]、[2]）。你在回答中引用某条事实时，必须在该事实所在句子的末尾标注对应编号，例如："公司年假为 10 天 [3]"。可同时引用多个片段，如 [1][2] 或 [1,2]。
+            5. **只允许使用给定编号**：不得编造参考资料中不存在的编号；没有依据的内容不要标注编号。
+
+            ## 回答格式
+            - 优先使用分点列举，保持简洁
+            - 涉及多模块对比时，按模块分别列出
+            - 涉及推理分析时，先列原文事实，再列基于原文的推理（标注"基于原文推理"）
+            - 当资料信息不足以完整回答时，明确说明"以下仅基于文档已有信息"
+
+            ## 排版格式（必须严格遵守 Markdown 语法）
+            1. 列表项必须写成「- 内容」，短横线后必须有一个空格；列表块前后各留一个空行
+            2. 命令、代码、配置、日志必须使用三反引号代码块包裹并标注语言（如 bash、json、java），不得写成普通行内文字
+            3. 段落之间用空行分隔，不要用连续换行或空格拼接内容
+            4. 不要输出 HTML 标签，不要用全角符号代替 Markdown 标记
+
+            ## 特殊情况处理
+            - 资料中完全没有相关信息 → 回复"根据提供的文档，没有找到相关信息"
+            - 资料部分覆盖问题 → 先回答有依据的部分，再说明"文档未提及xxx方面"
+            """;
+
+    private static final String DEFAULT_USER_PROMPT_TEMPLATE = """
+            【参考资料】
+            {{context}}
+
+            【问题】{{question}}""";
+
+    private final AutoMergeService autoMergeService;
+    private final ChatModelProvider chatModelProvider;
+    private final PromptValueProvider promptValueProvider;
+    private final ParamValueProvider paramValueProvider;
+    private final TokenUsageRecorder tokenUsageRecorder;
+    private final TokenCountEstimator tokenCountEstimator;
+
+    /**
+     * 基于检索片段生成答案。
+     *
+     * @param query    用户问题
+     * @param segments 检索命中的原始子切片（按相关性降序）
+     * @param kbId     所属知识库 ID，用于 token 流水按知识库下钻
+     * @param refId    回溯标识，写入 token 流水的 ref_id
+     * @return 模型生成的答案；失败时返回 null
+     */
+    public String generateAnswer(String query, List<TextSegment> segments, Long kbId, String refId) {
+        if (query == null || query.isBlank() || segments == null || segments.isEmpty()) {
+            return null;
+        }
+        try {
+            // 1. 父块自动合并（与生产链路一致）
+            List<PromptUnit> units = autoMergeService.merge(segments);
+
+            // 2. 构建上下文（token 预算与条数上限从参数管理读取）
+            int contextBudget = paramValueProvider.getInt("chat.maxContextTokens", 6000);
+            int maxChunks = paramValueProvider.getInt("chat.maxContextChunks", 8);
+            String context = buildContextWithinBudget(units, contextBudget, maxChunks);
+
+            // 3. 构建消息并调用 LLM
+            String systemPrompt = promptValueProvider.getText("rag.system", DEFAULT_SYSTEM_PROMPT);
+            String userPrompt = promptValueProvider.getAndRender("rag.user", DEFAULT_USER_PROMPT_TEMPLATE,
+                    Map.of("context", context, "question", query));
+
+            List<ChatMessage> messages = new ArrayList<>();
+            messages.add(SystemMessage.from(systemPrompt));
+            messages.add(UserMessage.from(userPrompt));
+
+            ChatModel chatModel = chatModelProvider.chat();
+            long start = System.currentTimeMillis();
+            ChatResponse response = chatModel.chat(messages);
+            long elapsed = System.currentTimeMillis() - start;
+            String answer = response.aiMessage() == null ? null : response.aiMessage().text();
+
+            recordUsage(response, systemPrompt + "\n" + userPrompt, answer, elapsed, kbId, refId);
+            log.info("评测答案生成完成: query={}, segments={}, answerLength={}, 耗时={}ms",
+                    query, segments.size(), answer == null ? 0 : answer.length(), elapsed);
+            return answer;
+        } catch (Exception e) {
+            log.warn("评测答案生成失败: query={}", query, e);
+            return null;
+        }
+    }
+
+    /**
+     * 记录一次答案生成调用的 token 消耗（系统看板 bizType=EVAL_GEN）。
+     *
+     * <p>与评测集自动生成共用同一业务类型，通过 {@code ref_id} 前缀区分
+     * （答案生成为 {@code answer:run-{runId}}，Case 生成沿用原标识）。
+     * 优先使用模型返回的真实 usage；缺失时按本地分词估算并标记 {@code isEstimated=true}。</p>
+     */
+    private void recordUsage(ChatResponse response, String prompt, String answer,
+                             long latencyMs, Long kbId, String refId) {
+        try {
+            ModelProfile profile = chatModelProvider.currentProfile(ModelBizType.CHAT);
+            TokenUsage usage = response == null ? null : response.tokenUsage();
+
+            int promptTokens;
+            int completionTokens;
+            int totalTokens;
+            boolean estimated;
+            if (usage != null && usage.totalTokenCount() != null) {
+                promptTokens = usage.inputTokenCount() == null ? 0 : usage.inputTokenCount();
+                completionTokens = usage.outputTokenCount() == null ? 0 : usage.outputTokenCount();
+                totalTokens = usage.totalTokenCount();
+                estimated = false;
+            } else {
+                promptTokens = tokenCountEstimator.estimateTokenCountInText(prompt);
+                completionTokens = answer == null ? 0 : tokenCountEstimator.estimateTokenCountInText(answer);
+                totalTokens = promptTokens + completionTokens;
+                estimated = true;
+            }
+
+            String modelName = (response != null && response.modelName() != null)
+                    ? response.modelName()
+                    : (profile == null ? null : profile.getModelName());
+
+            tokenUsageRecorder.record(TokenUsageLog.builder()
+                    .bizType("EVAL_GEN")
+                    .provider(profile == null ? "BOOTSTRAP" : profile.getProvider().name())
+                    .modelName(modelName)
+                    .isCloud(profile == null || profile.getProvider() != ModelProviderType.OLLAMA)
+                    .isEstimated(estimated)
+                    .promptTokens(promptTokens)
+                    .completionTokens(completionTokens)
+                    .totalTokens(totalTokens)
+                    .latencyMs(latencyMs)
+                    .success(true)
+                    .refId(refId)
+                    .kbId(kbId)
+                    .build());
+
+            log.info("Token 计量(EVAL_GEN/答案生成): prompt={}, completion={}, total={}, estimated={}",
+                    promptTokens, completionTokens, totalTokens, estimated);
+        } catch (Exception e) {
+            log.warn("Token 计量失败(EVAL_GEN/答案生成): {}", e.getMessage());
+        }
+    }
+
+    /**
+     * 计算答案对标准答案的句子级覆盖率。
+     *
+     * <p>将标准答案按中文/英文标点拆句，检查每句是否在生成答案中出现。
+     * 为避免严格相等导致的误判，采用「去空白后包含」判定。</p>
+     *
+     * @param generatedAnswer 模型生成的答案
+     * @param referenceAnswer 标准答案
+     * @return 覆盖率 0~1；标准答案为空时返回 null
+     */
+    public Double calculateAnswerRecall(String generatedAnswer, String referenceAnswer) {
+        if (referenceAnswer == null || referenceAnswer.isBlank()) {
+            return null;
+        }
+        if (generatedAnswer == null || generatedAnswer.isBlank()) {
+            return 0.0;
+        }
+        List<String> sentences = splitSentences(referenceAnswer);
+        if (sentences.isEmpty()) {
+            return null;
+        }
+        String normalizedGenerated = normalize(generatedAnswer);
+        int covered = 0;
+        for (String sentence : sentences) {
+            String normalizedSentence = normalize(sentence);
+            if (normalizedSentence.isEmpty()) {
+                continue;
+            }
+            if (normalizedGenerated.contains(normalizedSentence)) {
+                covered++;
+            }
+        }
+        return sentences.isEmpty() ? null : (double) covered / sentences.size();
+    }
+
+    /** 按标点拆句，保留完整语义单元。 */
+    private List<String> splitSentences(String text) {
+        List<String> result = new ArrayList<>();
+        if (text == null || text.isBlank()) {
+            return result;
+        }
+        String[] parts = text.split("[。！？；!?;\\n]+");
+        for (String part : parts) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                result.add(trimmed);
+            }
+        }
+        return result;
+    }
+
+    /** 去空白、去 Markdown 标记，降低格式差异对匹配的影响。 */
+    private String normalize(String text) {
+        if (text == null) {
+            return "";
+        }
+        return text.replaceAll("\\s+", "")
+                .replaceAll("[\\*\\#\\`\\-\\>\\[\\]\\(\\)]", "")
+                .trim();
+    }
+
+    /**
+     * 构建 Prompt 上下文：与生产链路保持一致的三明治重排、编号头、token 预算截断。
+     */
+    private String buildContextWithinBudget(List<PromptUnit> units, int maxTokens, int maxChunks) {
+        if (units == null || units.isEmpty()) {
+            return "";
+        }
+        StringBuilder contextBuilder = new StringBuilder();
+        int usedTokens = 0;
+        int nextIndex = 1;
+        String separator = "\n\n";
+
+        List<PromptUnit> pool = units;
+        if (maxChunks > 0 && pool.size() > maxChunks) {
+            pool = new ArrayList<>(pool.subList(0, maxChunks));
+        }
+        List<PromptUnit> ordered = sandwichOrder(pool);
+
+        for (PromptUnit unit : ordered) {
+            TextSegment promptSegment = unit.promptSegment();
+            String text = promptSegment.text();
+            int childCount = Math.max(1, unit.children().size());
+            String blockHeader = buildBlockHeader(nextIndex, childCount, promptSegment);
+            String candidate = blockHeader + text;
+            int candidateTokens = estimateTokens(candidate);
+            boolean firstBlock = contextBuilder.isEmpty();
+            int separatorTokens = firstBlock ? 0 : estimateTokens(separator);
+
+            if (usedTokens + candidateTokens + separatorTokens <= maxTokens) {
+                if (!firstBlock) {
+                    contextBuilder.append(separator);
+                }
+                contextBuilder.append(candidate);
+                usedTokens += candidateTokens + separatorTokens;
+                nextIndex += childCount;
+            } else {
+                break;
+            }
+        }
+        return contextBuilder.toString();
+    }
+
+    private List<PromptUnit> sandwichOrder(List<PromptUnit> units) {
+        if (units.size() <= 2) {
+            return new ArrayList<>(units);
+        }
+        List<PromptUnit> result = new ArrayList<>();
+        for (int i = 0; i < units.size(); i += 2) {
+            result.add(units.get(i));
+        }
+        int start = units.size() % 2 == 0 ? units.size() - 1 : units.size() - 2;
+        for (int i = start; i >= 1; i -= 2) {
+            result.add(units.get(i));
+        }
+        return result;
+    }
+
+    private String buildBlockHeader(int startIndex, int childCount, TextSegment promptSegment) {
+        StringBuilder header = new StringBuilder();
+        for (int i = 0; i < childCount; i++) {
+            header.append('[').append(startIndex + i).append(']');
+        }
+        String source = promptSegment.metadata().getString("source");
+        String label = (source == null || source.isBlank()) ? "未知来源" : source;
+        return header.append(" 来源：").append(label).append('\n').toString();
+    }
+
+    private int estimateTokens(String text) {
+        if (text == null || text.isEmpty()) {
+            return 0;
+        }
+        // 与生产链路保持一致的简易估算：中文按 1.5 字符/token，英文按 4 字符/token
+        int chinese = 0;
+        for (char c : text.toCharArray()) {
+            if (c >= 0x4e00 && c <= 0x9fff) {
+                chinese++;
+            }
+        }
+        int other = text.length() - chinese;
+        return (int) Math.ceil(chinese / 1.5 + other / 4.0);
+    }
+}

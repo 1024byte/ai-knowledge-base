@@ -77,7 +77,7 @@ import static com.hai.aiknowledgebase.common.FileUtils.*;
  * <ul>
  *   <li><b>文件上传</b>：接收文件 → 业务校验 → 存储 → 元数据入库 → 事务提交后触发异步向量化</li>
  *   <li><b>文件查询</b>：按知识库 ID 查询文件列表、分页查询、按文件哈希查询（秒传去重）</li>
- *   <li><b>文件删除</b>：逻辑删除，自动关联清理向量数据（待后续向量清理服务）</li>
+ *   <li><b>文件删除</b>：物理删除文档记录，同时清理切片、父块、向量、文件与去重记录</li>
  *   <li><b>状态管理</b>：内部方法供向量化流程更新解析状态</li>
  * </ul>
  *
@@ -439,23 +439,23 @@ public class KnowledgeDocumentService {
     // ======================== 删除 ========================
 
     /**
-     * <h3>删除文档（逻辑删除 + 关联资源清理）</h3>
+     * <h3>删除文档（物理删除 + 关联资源清理）</h3>
      *
-     * <p>执行逻辑删除的同时清理物理文件、切片、向量及哈希等派生资源，避免磁盘与向量库泄露。</p>
+     * <p>物理删除文档记录的同时清理物理文件、切片、父块、向量及哈希等派生资源。
+     * 检索/评测链路只信任「文档记录存在」这一事实，删除后该文档不会再被任何路径命中。</p>
      *
      * <h4>删除步骤</h4>
      * <ol>
-     *   <li>查询文档记录（含 is_deleted=1，用原生查询绕过逻辑删除过滤）</li>
-     *   <li>幂等判断：已逻辑删除的记录返回 400</li>
+     *   <li>查询文档记录，不存在返回 404（物理删除，重复删除即为 404）</li>
      *   <li>清理关联资源（best-effort）：
      *     <ul>
      *       <li>物理文件：原始文件（{@code file_url}）、解析文件（{@code parsed_text_url}）</li>
-     *       <li>切片数据：{@code knowledge_document_chunk}</li>
+     *       <li>切片与父块：{@code knowledge_document_chunk}、{@code knowledge_document_parent_chunk}</li>
      *       <li>向量数据：PGVector 向量 + BM25 关键词索引</li>
      *       <li>文件哈希去重记录</li>
      *     </ul>
      *   </li>
-     *   <li>逻辑删除数据库记录（is_deleted=1）</li>
+     *   <li>物理删除数据库记录（子表由 {@code ON DELETE CASCADE} 兜底）</li>
      * </ol>
      *
      * <h4>文件清理策略</h4>
@@ -463,35 +463,28 @@ public class KnowledgeDocumentService {
      * 远端 URL 文件不处理（无法删除服务端资源）。</p>
      *
      * @param id 文档 ID
-     * @return 被删除的文档信息（isDeleted=1）
-     * @throws BusinessException 文件不存在或已删除时抛出
+     * @return 被删除的文档信息
+     * @throws BusinessException 文件不存在时抛出
      */
     @Transactional
     public KnowledgeDocumentVO delete(Long id) {
-        // ===== 1. 查询文档（绕过逻辑删除过滤） =====
-        KnowledgeDocument doc = knowledgeDocumentMapper.selectByIdIncludeDeleted(id);
+        // ===== 1. 查询文档 =====
+        KnowledgeDocument doc = knowledgeDocumentMapper.selectById(id);
         if (doc == null) {
             throw new BusinessException(404, "文件不存在");
         }
         checkDocumentPermission(doc, Role.EDITOR);
 
-        // ===== 2. 幂等判断 =====
-        if (Integer.valueOf(1).equals(doc.getIsDeleted())) {
-            throw new BusinessException(400, "文件已删除");
-        }
-
         log.info("删除知识库文件: id={}, fileName={}, fileUrl={}, parsedTextUrl={}",
                 id, doc.getFileName(), doc.getFileUrl(), doc.getParsedTextUrl());
 
-        // ===== 3. 清理关联资源（物理文件 + 切片 + 向量 + 哈希） =====
+        // ===== 2. 清理关联资源（物理文件 + 切片 + 父块 + 向量 + 哈希） =====
         cleanupDocumentResources(doc);
 
-        // ===== 4. 逻辑删除数据库记录 =====
+        // ===== 3. 物理删除数据库记录 =====
         knowledgeDocumentMapper.deleteById(id);
-        log.info("知识库文件已逻辑删除: id={}, fileName={}", id, doc.getFileName());
+        log.info("知识库文件已删除: id={}, fileName={}", id, doc.getFileName());
 
-        // 标记已删除，让返回 VO 反映删除状态
-        doc.setIsDeleted(1);
         return toVO(doc);
     }
 
@@ -501,6 +494,7 @@ public class KnowledgeDocumentService {
      * <p>清理文档的所有派生资源，供单个删除与知识库级联删除复用：</p>
      * <ol>
      *   <li>物理文件：原始上传文件 + 解析输出文件</li>
+     *   <li>父块数据：{@code knowledge_document_parent_chunk} 物理删除（先于子切片，避免外键置空）</li>
      *   <li>切片数据：{@code knowledge_document_chunk} 物理删除</li>
      *   <li>向量数据：PGVector 向量 + BM25 关键词索引</li>
      *   <li>文件哈希去重记录</li>
@@ -511,6 +505,9 @@ public class KnowledgeDocumentService {
     private void cleanupDocumentResources(KnowledgeDocument doc) {
         deleteFileIfLocal(doc.getFileUrl(), "原始文件");
         deleteFileIfLocal(doc.getParsedTextUrl(), "解析文件");
+
+        knowledgeDocumentParentChunkMapper.delete(new LambdaQueryWrapper<KnowledgeDocumentParentChunk>()
+                .eq(KnowledgeDocumentParentChunk::getDocumentId, doc.getId()));
 
         knowledgeDocumentChunkMapper.delete(new LambdaQueryWrapper<KnowledgeDocumentChunk>()
                 .eq(KnowledgeDocumentChunk::getDocumentId, doc.getId()));
@@ -577,7 +574,7 @@ public class KnowledgeDocumentService {
         }
         knowledgeDocumentMapper.delete(wrapper);
 
-        log.info("知识库文件已全部逻辑删除: kbId={}", kbId);
+        log.info("知识库文件已全部删除: kbId={}", kbId);
     }
 
     // ======================== 文档解析内容预览 ========================
@@ -1909,7 +1906,6 @@ public class KnowledgeDocumentService {
         vo.setCreatedBy(doc.getCreatedBy());
         vo.setCreatedAt(doc.getCreatedAt());
         vo.setUpdatedAt(doc.getUpdatedAt());
-        vo.setIsDeleted(doc.getIsDeleted());
         return vo;
     }
 

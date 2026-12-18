@@ -34,6 +34,9 @@ public class EvalCase {
     @TableField(value = "relevant_chunk_ids", typeHandler = JsonbHandlers.LongList.class)
     private List<Long> relevantChunkIds;
 
+    /** 标准答案，用于生成层评测（答案质量评分）；为空时跳过该 Case 的答案生成 */
+    private String referenceAnswer;
+
     @TableField(value = "tags", typeHandler = JsonbHandlers.StringList.class)
     private List<String> tags;
 

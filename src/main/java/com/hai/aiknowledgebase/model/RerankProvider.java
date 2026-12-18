@@ -24,11 +24,11 @@ import java.util.List;
 public class RerankProvider implements Reranker {
 
     /**
-     * 云端精排单请求候选硬上限。
+     * 云端精排单请求候选硬上限（供应商接口保护）。
      *
-     * <p>阿里云 Rerank 大批量请求的候选文本上限为 200 条，超出直接拒绝；
-     * param_metadata 里 rerank.maxDocs 允许配到 300，所以此处必须兜底钳制，
-     * 否则超限请求会被接口打回并静默降级到本地 ONNX。</p>
+     * <p>阿里云 Rerank 大批量请求的候选文本上限为 200 条，超出直接拒绝。
+     * 业务侧已通过 {@link Reranker#MAX_DOCS_LIMIT}（25）统一收口，
+     * 此处仅在直改库等绕过校验的场景下兜底，避免请求被打回后静默降级到本地 ONNX。</p>
      */
     private static final int MAX_CLOUD_DOCS = 200;
 

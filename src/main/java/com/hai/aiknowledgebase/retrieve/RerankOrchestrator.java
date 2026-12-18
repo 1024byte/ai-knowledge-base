@@ -68,6 +68,9 @@ public class RerankOrchestrator {
      */
     public List<RankedResult> rerank(String query, List<RankedResult> candidates,
                                      int maxDocs, long timeoutMs) {
+        // 最后防线：无论上游传什么，精排候选数都不超过全局硬上限（本地 OOM / 云端计费保护）
+        int effectiveMaxDocs = maxDocs > Reranker.MAX_DOCS_LIMIT
+                ? Reranker.MAX_DOCS_LIMIT : maxDocs;
         // 精排输入补上标题路径/章节上下文：长文档中答案句脱离标题后主题会漂移，
         // 只喂正文容易被 Cross-Encoder 判为不相关
         List<String> docTexts = candidates.stream()
@@ -75,7 +78,7 @@ public class RerankOrchestrator {
                 .collect(Collectors.toList());
 
         List<RerankResult> rerankResults =
-                reranker.rerank(query, docTexts, candidates.size(), maxDocs, timeoutMs);
+                reranker.rerank(query, docTexts, candidates.size(), effectiveMaxDocs, timeoutMs);
 
         List<RankedResult> reranked = new ArrayList<>();
         for (RerankResult rr : rerankResults) {

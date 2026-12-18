@@ -20,9 +20,6 @@ spring:
     global-config:
       db-config:
         id-type: auto
-        logic-delete-field: status
-        logic-delete-value: deleted
-        logic-not-delete-value: active
 
 # CORS配置
 cors:

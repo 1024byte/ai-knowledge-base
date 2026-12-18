@@ -14,6 +14,7 @@ import com.hai.aiknowledgebase.mapper.EvalCaseMapper;
 import com.hai.aiknowledgebase.mapper.EvalRunCaseMapper;
 import com.hai.aiknowledgebase.mapper.EvalRunMapper;
 import com.hai.aiknowledgebase.mapper.KnowledgeDocumentChunkMapper;
+import dev.langchain4j.data.segment.TextSegment;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
@@ -40,6 +41,7 @@ public class EvalRunExecutor {
     private final EvalRunCaseMapper runCaseMapper;
     private final KnowledgeDocumentChunkMapper chunkMapper;
     private final RecallTestService recallTestService;
+    private final EvalAnswerGenerator answerGenerator;
     private final ThreadPoolTaskExecutor taskExecutor;
 
     private final Map<Long, AtomicBoolean> cancelFlags = new ConcurrentHashMap<>();
@@ -49,12 +51,14 @@ public class EvalRunExecutor {
                            EvalRunCaseMapper runCaseMapper,
                            KnowledgeDocumentChunkMapper chunkMapper,
                            RecallTestService recallTestService,
+                           EvalAnswerGenerator answerGenerator,
                            @Qualifier("evalTaskExecutor") ThreadPoolTaskExecutor taskExecutor) {
         this.runMapper = runMapper;
         this.caseMapper = caseMapper;
         this.runCaseMapper = runCaseMapper;
         this.chunkMapper = chunkMapper;
         this.recallTestService = recallTestService;
+        this.answerGenerator = answerGenerator;
         this.taskExecutor = taskExecutor;
     }
 
@@ -102,6 +106,7 @@ public class EvalRunExecutor {
             List<EvalMetricsCalculator.CaseMetrics> successfulMetrics = new ArrayList<>();
             List<EvalMetricsCalculator.ChunkCaseMetrics> successfulChunkMetrics = new ArrayList<>();
             List<EvalMetricsCalculator.ChunkCaseMetrics> successfulContentMetrics = new ArrayList<>();
+            List<Double> successfulAnswerRecalls = new ArrayList<>();
             List<Long> successfulTimes = new ArrayList<>();
             // 分阶段耗时样本：改写 / 向量 / BM25 / 重排，未启用的阶段不会出现
             Map<String, List<Long>> stageSamples = new LinkedHashMap<>();
@@ -134,6 +139,24 @@ public class EvalRunExecutor {
                     EvalMetricsCalculator.ChunkCaseMetrics contentMetrics =
                             EvalMetricsCalculator.contentCaseMetrics(response, goldSet);
                     long totalMs = response.getTotalMs() == null ? 0L : response.getTotalMs();
+
+                    // 生成层评测：仅当开启开关且 Case 有标准答案时执行
+                    String generatedAnswer = null;
+                    Double answerRecall = null;
+                    if (Boolean.TRUE.equals(run.getConfigSnapshot().getEnableAnswerGeneration())
+                            && evalCase.getReferenceAnswer() != null
+                            && !evalCase.getReferenceAnswer().isBlank()) {
+                        try {
+                            List<TextSegment> segments = buildSegmentsFromResponse(response);
+                            generatedAnswer = answerGenerator.generateAnswer(
+                                    evalCase.getQuery(), segments, run.getKbId(), "answer:run-" + runId);
+                            answerRecall = answerGenerator.calculateAnswerRecall(
+                                    generatedAnswer, evalCase.getReferenceAnswer());
+                        } catch (Exception e) {
+                            log.warn("评测答案生成异常: runId={}, caseId={}", runId, evalCase.getId(), e);
+                        }
+                    }
+
                     runCaseMapper.insert(EvalRunCase.builder()
                             .runId(runId)
                             .caseId(evalCase.getId())
@@ -158,6 +181,9 @@ public class EvalRunExecutor {
                             .contentRecallAt5(contentMetrics == null ? null : contentMetrics.recallAt(5))
                             .contentNdcgAt10(contentMetrics == null ? null : contentMetrics.ndcgAt(10))
                             .contentMrr(contentMetrics == null ? null : contentMetrics.mrr())
+                            .generatedAnswer(generatedAnswer)
+                            .referenceAnswer(evalCase.getReferenceAnswer())
+                            .answerRecall(answerRecall)
                             .totalMs(totalMs)
                             .rewriteMs(response.getRewriteMs())
                             .vectorMs(response.getVectorMs())
@@ -176,6 +202,9 @@ public class EvalRunExecutor {
                     }
                     if (contentMetrics != null) {
                         successfulContentMetrics.add(contentMetrics);
+                    }
+                    if (answerRecall != null) {
+                        successfulAnswerRecalls.add(answerRecall);
                     }
                     successfulTimes.add(totalMs);
                     addStageSample(stageSamples, "rewrite", response.getRewriteMs());
@@ -229,6 +258,14 @@ public class EvalRunExecutor {
                 summary.setStageAvgMs(stageLatency.avg());
                 summary.setStageP50Ms(stageLatency.p50());
                 summary.setStageP95Ms(stageLatency.p95());
+                if (!successfulAnswerRecalls.isEmpty()) {
+                    double sum = 0;
+                    for (Double recall : successfulAnswerRecalls) {
+                        sum += recall;
+                    }
+                    summary.setAnswerRecall(Math.round(sum / successfulAnswerRecalls.size() * 10000.0) / 10000.0);
+                    summary.setAnswerEvaluatedCount(successfulAnswerRecalls.size());
+                }
             }
             boolean canceled = isCanceled(runId, cancelFlag);
             LocalDateTime finishedAt = LocalDateTime.now();
@@ -370,6 +407,48 @@ public class EvalRunExecutor {
                 .enableRewrite(config.getEnableRewrite())
                 .excludeKeywords(copy(config.getExcludeKeywords()))
                 .build();
+    }
+
+    /**
+     * 从召回测试响应中重建 TextSegment 列表，用于答案生成。
+     *
+     * <p>需要保留 parent_chunk_id 元数据，以便 AutoMergeService 正确合并父块。</p>
+     */
+    private List<TextSegment> buildSegmentsFromResponse(RecallTestResponse response) {
+        if (response == null || response.getResults() == null
+                || response.getResults().getFinalResults() == null
+                || response.getResults().getFinalResults().isEmpty()) {
+            return List.of();
+        }
+        List<RecallTestResponse.RecallResultItem> items = response.getResults().getFinalResults();
+        Set<Long> chunkIds = new LinkedHashSet<>();
+        for (RecallTestResponse.RecallResultItem item : items) {
+            if (item.getChunkId() != null) {
+                chunkIds.add(item.getChunkId());
+            }
+        }
+        if (chunkIds.isEmpty()) {
+            return List.of();
+        }
+        Map<Long, KnowledgeDocumentChunk> chunkMap = new HashMap<>();
+        for (KnowledgeDocumentChunk chunk : chunkMapper.selectBatchIds(chunkIds)) {
+            chunkMap.put(chunk.getId(), chunk);
+        }
+        List<TextSegment> segments = new ArrayList<>();
+        for (RecallTestResponse.RecallResultItem item : items) {
+            KnowledgeDocumentChunk chunk = chunkMap.get(item.getChunkId());
+            if (chunk == null || chunk.getText() == null) {
+                continue;
+            }
+            dev.langchain4j.data.document.Metadata metadata = new dev.langchain4j.data.document.Metadata();
+            metadata.put("source", item.getSource() == null ? "未知来源" : item.getSource());
+            metadata.put("document_id", item.getDocumentId());
+            if (chunk.getParentChunkId() != null) {
+                metadata.put("parent_chunk_id", chunk.getParentChunkId());
+            }
+            segments.add(TextSegment.from(chunk.getText(), metadata));
+        }
+        return segments;
     }
 
     private boolean isCanceled(Long runId, AtomicBoolean cancelFlag) {

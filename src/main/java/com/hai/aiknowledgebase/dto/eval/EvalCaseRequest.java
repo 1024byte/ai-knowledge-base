@@ -12,6 +12,8 @@ public class EvalCaseRequest {
     private List<Long> relevantDocumentIds;
     /** 证据切片；为空表示按文档级口径评测 */
     private List<Long> relevantChunkIds;
+    /** 标准答案，用于生成层评测 */
+    private String referenceAnswer;
     private List<String> tags;
     private Integer sortOrder;
 

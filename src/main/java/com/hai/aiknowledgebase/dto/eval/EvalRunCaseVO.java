@@ -40,6 +40,8 @@ public class EvalRunCaseVO {
     private Double contentRecallAt5;
     private Double contentNdcgAt10;
     private Double contentMrr;
+    /** 生成层评测：答案对标准答案的覆盖率，未启用为 null */
+    private Double answerRecall;
     private Long totalMs;
     /** 分阶段耗时：改写 / 向量召回 / 关键词召回 / 重排，未启用为 null */
     private Long rewriteMs;

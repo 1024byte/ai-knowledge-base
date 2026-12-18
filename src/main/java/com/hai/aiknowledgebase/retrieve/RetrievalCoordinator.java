@@ -125,8 +125,8 @@ public class RetrievalCoordinator {
         boolean rerankEnabled = paramValueProvider.getBoolean(
                 "rerank.enabled", reranker.isEnabled());
         // 精排候选上限与超时：参数管理可热更；参数缺失时用内置常数兜底，不再读取实现类/yml 默认值
-        int rerankMaxDocs = paramValueProvider.getInt(
-                "rerank.maxDocs", DEFAULT_RERANK_MAX_DOCS);
+        int rerankMaxDocs = clampRerankMaxDocs(paramValueProvider.getInt(
+                "rerank.maxDocs", DEFAULT_RERANK_MAX_DOCS));
         long rerankTimeoutMs = paramValueProvider.getInt(
                 "rerank.timeoutMs", (int) reranker.getTimeoutMs());
         log.info("开始检索，用户查询: {} | topK: {} | minScore: {} | 扩展词: {} | 排除词: {} | kbIds: {} | rerankEnabled: {} | rerankMaxDocs: {} | rerankTimeoutMs: {}",
@@ -164,8 +164,8 @@ public class RetrievalCoordinator {
                 "rerank.enabled", reranker.isEnabled());
         double rerankMinScore = paramValueProvider.getDouble(
                 "rerank.minScore", reranker.getMinScore());
-        int rerankMaxDocs = paramValueProvider.getInt(
-                "rerank.maxDocs", DEFAULT_RERANK_MAX_DOCS);
+        int rerankMaxDocs = clampRerankMaxDocs(paramValueProvider.getInt(
+                "rerank.maxDocs", DEFAULT_RERANK_MAX_DOCS));
         int rerankCandidateCount = paramValueProvider.getInt("rerank.candidateCount", 0);
         long rerankTimeoutMs = paramValueProvider.getInt(
                 "rerank.timeoutMs", (int) reranker.getTimeoutMs());
@@ -222,6 +222,21 @@ public class RetrievalCoordinator {
      * 避免出现「参数管理 15、代码 30」这种双默认值互相矛盾的情况。</p>
      */
     private static final int DEFAULT_RERANK_MAX_DOCS = 15;
+
+    /**
+     * 精排候选数硬钳制：{@code rerank.maxDocs} 超过 {@link Reranker#MAX_DOCS_LIMIT} 时收敛并告警。
+     *
+     * <p>参数管理写入侧已按 1~25 校验，此处的钳制用于兜住直改库、历史脏数据与参数快照回放
+     * 等绕过校验的场景，避免本地 ONNX 精排 OOM 或云端按量计费失控。</p>
+     */
+    private int clampRerankMaxDocs(int maxDocs) {
+        if (maxDocs > Reranker.MAX_DOCS_LIMIT) {
+            log.warn("rerank.maxDocs={} 超过硬上限 {}（本地精排 OOM / 云端精排计费保护），已钳制",
+                    maxDocs, Reranker.MAX_DOCS_LIMIT);
+            return Reranker.MAX_DOCS_LIMIT;
+        }
+        return maxDocs;
+    }
 
     /**
      * 计算实际送入精排的候选上限：{@code rerank.candidateCount} 与 {@code rerank.maxDocs} 取小。
@@ -583,9 +598,9 @@ public class RetrievalCoordinator {
         boolean rerankFuse = enableRerank && needVector && needBm25 && "rerank_fuse".equals(rerankStage);
         // 动态参数全部按全局作用域读取；rerankMaxDocs / candidateCount 支持请求级覆盖（仅召回测试）
         // 精排候选上限与超时：请求覆盖 > 全局参数 > 内置常数兜底
-        int rerankMaxDocs = rerankMaxDocsOverride > 0
+        int rerankMaxDocs = clampRerankMaxDocs(rerankMaxDocsOverride > 0
                 ? rerankMaxDocsOverride
-                : paramValueProvider.getInt("rerank.maxDocs", DEFAULT_RERANK_MAX_DOCS);
+                : paramValueProvider.getInt("rerank.maxDocs", DEFAULT_RERANK_MAX_DOCS));
         int rerankCandidateCount = candidateCountOverride > 0
                 ? candidateCountOverride
                 : paramValueProvider.getInt("rerank.candidateCount", 0);

@@ -199,7 +199,6 @@ class EvalDatasetServiceTest {
         document.setId(id);
         document.setKbId(1L);
         document.setFileName(fileName);
-        document.setIsDeleted(0);
         return document;
     }
 }

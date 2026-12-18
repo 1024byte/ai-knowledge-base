@@ -19,6 +19,8 @@ public class EvalCaseVO {
     private String query;
     private List<Long> relevantDocumentIds;
     private List<Long> relevantChunkIds;
+    /** 标准答案，用于生成层评测 */
+    private String referenceAnswer;
     private List<DocBrief> relevantDocuments;
     private List<String> tags;
     private Integer sortOrder;

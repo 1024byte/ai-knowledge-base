@@ -101,14 +101,12 @@ public class EvalCaseGenerateExecutor {
         if (documentIds == null || documentIds.isEmpty()) {
             docs = documentMapper.selectList(new LambdaQueryWrapper<KnowledgeDocument>()
                     .eq(KnowledgeDocument::getKbId, kbId)
-                    .eq(KnowledgeDocument::getIsDeleted, 0)
                     .orderByDesc(KnowledgeDocument::getId));
         } else {
             docs = documentMapper.selectBatchIds(documentIds);
-            docs.removeIf(d -> !Objects.equals(d.getKbId(), kbId)
-                    || (d.getIsDeleted() != null && d.getIsDeleted() == 1));
+            docs.removeIf(d -> !Objects.equals(d.getKbId(), kbId));
             if (docs.isEmpty()) {
-                throw new BusinessException(400, "指定的文档不属于该评测集知识库或已删除");
+                throw new BusinessException(400, "指定的文档不属于该评测集知识库");
             }
         }
 

@@ -53,6 +53,13 @@ public class EvalRunCaseDetailVO {
     private List<Long> retrievedDocumentIds;
     private List<Double> retrievedScores;
 
+    /** 生成层评测：标准答案 */
+    private String referenceAnswer;
+    /** 生成层评测：模型生成的答案 */
+    private String generatedAnswer;
+    /** 生成层评测：答案覆盖率 */
+    private Double answerRecall;
+
     /** 完整 RecallTestResponse，结构与召回测试接口一致。 */
     private RecallTestResponse resultSnapshot;
 }

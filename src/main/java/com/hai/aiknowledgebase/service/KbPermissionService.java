@@ -101,7 +101,7 @@ public class KbPermissionService {
      * 获取用户可见的知识库 ID 列表。
      *
      * <p>汇总三类来源并去重：{@code kb_members} 命中、公开知识库、创建者兜底。
-     * 最后通过 {@code knowledge_base} 主表过滤掉已逻辑删除的知识库
+     * 最后通过 {@code knowledge_base} 主表过滤掉已删除的知识库
      * （避免残留成员记录指向已删除的知识库）。</p>
      *
      * @param userId 用户 ID

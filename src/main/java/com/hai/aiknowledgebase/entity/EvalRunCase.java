@@ -80,6 +80,15 @@ public class EvalRunCase {
     private Double contentNdcgAt10;
     private Double contentMrr;
 
+    /** 生成层评测：标准答案快照 */
+    private String referenceAnswer;
+
+    /** 生成层评测：模型基于检索上下文生成的答案 */
+    private String generatedAnswer;
+
+    /** 生成层评测：答案对标准答案的句子级覆盖率，0~1 */
+    private Double answerRecall;
+
     private Long totalMs;
     /** 以下为检索链路分阶段耗时，未开启对应阶段时为空 */
     private Long rewriteMs;

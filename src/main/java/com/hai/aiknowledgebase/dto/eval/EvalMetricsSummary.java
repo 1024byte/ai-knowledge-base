@@ -46,6 +46,11 @@ public class EvalMetricsSummary {
     private Double contentMrr;
     private Map<String, Double> contentNdcg;
 
+    /** 生成层评测：平均答案覆盖率，仅统计开启答案生成且有标准答案的 Case */
+    private Double answerRecall;
+    /** 生成层评测：参与答案质量统计的 Case 数 */
+    private Integer answerEvaluatedCount;
+
     /** 成功 Case 平均耗时（含改写） */
     private Long avgMs;
     private Long p50Ms;

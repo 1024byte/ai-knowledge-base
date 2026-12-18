@@ -2,6 +2,7 @@ package com.hai.aiknowledgebase.controller;
 
 import com.hai.aiknowledgebase.common.Result;
 import com.hai.aiknowledgebase.dto.ParamApplyRequest;
+import com.hai.aiknowledgebase.dto.ParamDescRequest;
 import com.hai.aiknowledgebase.dto.ParamItemVO;
 import com.hai.aiknowledgebase.dto.ParamResetRequest;
 import com.hai.aiknowledgebase.dto.ParamRollbackRequest;
@@ -77,6 +78,24 @@ public class ParamController {
         log.info("保存参数草稿: kbId={}, key={}, value={}",
                 request.getKbId(), request.getParamKey(), request.getParamValue());
         paramService.save(request.getKbId(), request.getParamKey(), request.getParamValue());
+        return Result.success();
+    }
+
+    /**
+     * <h3>更新参数描述（需全局管理员）</h3>
+     *
+     * <p>仅修改参数说明文案（param_metadata.description），不影响参数值与生产检索行为。</p>
+     *
+     * <h4>请求示例</h4>
+     * <pre>{@code
+     * POST /api/params/description
+     * { "paramKey": "rerank.maxDocs", "description": "单次 Rerank 最大候选数..." }
+     * }</pre>
+     */
+    @PostMapping("/description")
+    public Result<Void> updateDescription(@Valid @RequestBody ParamDescRequest request) {
+        log.info("更新参数描述: key={}", request.getParamKey());
+        paramService.updateDescription(request.getParamKey(), request.getDescription());
         return Result.success();
     }
 

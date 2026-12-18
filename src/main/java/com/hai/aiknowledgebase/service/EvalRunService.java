@@ -328,7 +328,7 @@ public class EvalRunService {
         int maxCandidates = request.getMaxCandidates() == null ? 100 : request.getMaxCandidates();
         checkRange("maxCandidates", maxCandidates, 1, 500);
         if (request.getRerankMaxDocs() != null) {
-            checkRange("rerankMaxDocs", request.getRerankMaxDocs(), 1, 300);
+            checkRange("rerankMaxDocs", request.getRerankMaxDocs(), 1, 25);
         }
         double threshold = request.getThreshold() == null ? 0.3 : request.getThreshold();
         if (threshold < 0 || threshold > 1) {
@@ -364,6 +364,7 @@ public class EvalRunService {
                 .maxCandidates(maxCandidates)
                 .topN(topN)
                 .enableRewrite(enableRewrite)
+                .enableAnswerGeneration(Boolean.TRUE.equals(request.getEnableAnswerGeneration()))
                 .excludeKeywords(request.getExcludeKeywords() == null
                         ? List.of() : new ArrayList<>(request.getExcludeKeywords()))
                 .build();
@@ -615,6 +616,7 @@ public class EvalRunService {
                 .contentRecallAt5(c.getContentRecallAt5())
                 .contentNdcgAt10(c.getContentNdcgAt10())
                 .contentMrr(c.getContentMrr())
+                .answerRecall(c.getAnswerRecall())
                 .totalMs(c.getTotalMs())
                 .rewriteMs(c.getRewriteMs())
                 .vectorMs(c.getVectorMs())
@@ -663,6 +665,9 @@ public class EvalRunService {
                 .errorMessage(c.getErrorMessage())
                 .retrievedDocumentIds(c.getRetrievedDocumentIds())
                 .retrievedScores(c.getRetrievedScores())
+                .referenceAnswer(c.getReferenceAnswer())
+                .generatedAnswer(c.getGeneratedAnswer())
+                .answerRecall(c.getAnswerRecall())
                 .resultSnapshot(c.getResultSnapshot())
                 .build();
     }

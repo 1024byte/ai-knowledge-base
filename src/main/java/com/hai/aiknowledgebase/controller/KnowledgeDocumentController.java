@@ -26,7 +26,7 @@ import java.util.List;
  *   <tr><td>POST</td><td>/api/knowledge-documents/upload</td><td>上传知识库文件</td></tr>
  *   <tr><td>GET</td><td>/api/knowledge-documents</td><td>查询文件列表（支持分页+筛选）</td></tr>
  *   <tr><td>GET</td><td>/api/knowledge-documents/{id}</td><td>获取文件详情</td></tr>
- *   <tr><td>DELETE</td><td>/api/knowledge-documents/{id}</td><td>删除文件（逻辑删除）</td></tr>
+ *   <tr><td>DELETE</td><td>/api/knowledge-documents/{id}</td><td>删除文件（物理删除）</td></tr>
  *   <tr><td>POST</td><td>/api/knowledge-documents/{id}/parse</td><td>解析文档为 Markdown</td></tr>
  *   <tr><td>GET</td><td>/api/knowledge-documents/{id}/content</td><td>读取解析后的文档内容</td></tr>
  *   <tr><td>PUT</td><td>/api/knowledge-documents/{id}/content</td><td>保存编辑后的解析内容</td></tr>
@@ -179,8 +179,8 @@ public class KnowledgeDocumentController {
     /**
      * <h3>删除文档</h3>
      *
-     * <p>逻辑删除数据库记录，同时清理磁盘上的原始文件和解析输出文件。
-     * 远端 URL 文件不处理，文件不存在不报错。</p>
+     * <p>物理删除文档记录，同时清理切片、父块、向量、去重记录以及磁盘上的原始文件和解析输出文件。
+     * 远端 URL 文件不处理，文件不存在不报错。删除后不可恢复。</p>
      *
      * <h4>请求示例</h4>
      * <pre>{@code
@@ -190,9 +190,10 @@ public class KnowledgeDocumentController {
      * <h4>删除范围</h4>
      * <table>
      *   <tr><th>资源</th><th>路径来源</th><th>行为</th></tr>
- *   <tr><td>数据库记录</td><td>—</td><td>逻辑删除（is_deleted=1）</td></tr>
+ *   <tr><td>数据库记录</td><td>—</td><td>物理删除</td></tr>
  *   <tr><td>原始文件</td><td>file_url</td><td>本地路径 → 删除；远端 URL → 跳过</td></tr>
  *   <tr><td>解析输出</td><td>parsed_text_url</td><td>本地路径 → 删除；远端 URL → 跳过</td></tr>
+ *   <tr><td>父块数据</td><td>knowledge_document_parent_chunk</td><td>物理删除（含级联兜底）</td></tr>
  *   <tr><td>切片数据</td><td>knowledge_document_chunk</td><td>物理删除（级联）</td></tr>
  *   <tr><td>向量数据</td><td>PGVector + BM25</td><td>删除该文档全部向量与关键词索引</td></tr>
  *   <tr><td>哈希记录</td><td>document_hash</td><td>删除秒传去重记录</td></tr>
@@ -201,8 +202,7 @@ public class KnowledgeDocumentController {
      * <h4>错误码</h4>
      * <table>
      *   <tr><th>HTTP</th><th>message</th><th>说明</th></tr>
-     *   <tr><td>404</td><td>文件不存在</td><td>id 无对应记录</td></tr>
-     *   <tr><td>400</td><td>文件已删除</td><td>幂等保护：已逻辑删除的记录不再重复操作</td></tr>
+     *   <tr><td>404</td><td>文件不存在</td><td>id 无对应记录（物理删除后重复删除同样返回 404）</td></tr>
      * </table>
      *
      * @param id 文档 ID

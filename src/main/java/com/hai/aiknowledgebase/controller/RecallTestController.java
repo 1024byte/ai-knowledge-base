@@ -83,15 +83,30 @@ public class RecallTestController {
             throw new BusinessException(400, "maxCandidates 必须在 1~500 之间");
         }
         // 精排候选上限：留空表示使用参数管理 rerank.maxDocs
+        // 上限 25：本地 ONNX 精排配置不高时调大易 OOM 且明显变慢；云端魔力方舟 ≤25 为免费档，
+        // 阿里云百炼按量计费，25 条是当前成本与效果平衡后的硬上限
         if (request.getRerankMaxDocs() != null
-                && (request.getRerankMaxDocs() < 1 || request.getRerankMaxDocs() > 300)) {
-            throw new BusinessException(400, "rerankMaxDocs 必须在 1~300 之间");
+                && (request.getRerankMaxDocs() < 1 || request.getRerankMaxDocs() > 25)) {
+            throw new BusinessException(400, "rerankMaxDocs 必须在 1~25 之间");
         }
         if (request.getTopN() == null) {
             request.setTopN(request.getTopK());
         }
         if (request.getTopN() < 1 || request.getTopN() > 50) {
             throw new BusinessException(400, "topN 必须在 1~50 之间");
+        }
+        // 精排候选数：null / 0 表示不额外限制（由参数管理 rerank.candidateCount / rerank.maxDocs 兜底）
+        // 上限 25：与 rerank.maxDocs 同口径，候选数超过安全上限无意义且只会放大云端计费
+        Integer candidateCount = request.getCandidateCount();
+        if (candidateCount != null) {
+            if (candidateCount < 0 || candidateCount > 25) {
+                throw new BusinessException(400, "candidateCount 必须在 0~25 之间");
+            }
+            // 不阻断：候选数小于 topN 时最终结果会被钳制，记录告警便于排查“目标 N 条只返回 M 条”
+            if (candidateCount > 0 && candidateCount < request.getTopN()) {
+                log.warn("召回测试 candidateCount={} 小于 topN={}，最终结果条数将被钳制",
+                        candidateCount, request.getTopN());
+            }
         }
 
         if (request.getThreshold() == null) {

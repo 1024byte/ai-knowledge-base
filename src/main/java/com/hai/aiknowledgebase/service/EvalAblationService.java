@@ -307,7 +307,6 @@ public class EvalAblationService {
         addChange(changes, "bm25Threshold", "BM25 相对阈值", a.getBm25Threshold(), b.getBm25Threshold());
         addChange(changes, "enableRerank", "Rerank", a.getEnableRerank(), b.getEnableRerank());
         addChange(changes, "enableRewrite", "查询改写", a.getEnableRewrite(), b.getEnableRewrite());
-        addChange(changes, "excludeKeywords", "排除关键词", a.getExcludeKeywords(), b.getExcludeKeywords());
         if (Boolean.TRUE.equals(a.getEnableRerank()) && Boolean.TRUE.equals(b.getEnableRerank())) {
             addChange(changes, "rerankStage", "Rerank 阶段", a.getRerankStage(), b.getRerankStage());
             addChange(changes, "rerankThreshold", "Rerank 阈值", a.getRerankThreshold(), b.getRerankThreshold());

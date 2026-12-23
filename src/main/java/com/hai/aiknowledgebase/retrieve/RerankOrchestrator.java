@@ -2,7 +2,6 @@ package com.hai.aiknowledgebase.retrieve;
 
 import com.hai.aiknowledgebase.model.RerankResult;
 import com.hai.aiknowledgebase.model.Reranker;
-import com.hai.aiknowledgebase.service.ChineseTokenizerService;
 import com.hai.aiknowledgebase.service.ParamValueProvider;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -11,11 +10,9 @@ import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -25,7 +22,6 @@ import java.util.stream.Collectors;
  * <ul>
  *   <li>{@link #rerank}：调用 Cross-Encoder 精排并用精排分替换原始分</li>
  *   <li>{@link #filterByMinScore}：按分数阈值过滤，全部剔除时降级保留</li>
- *   <li>{@link #filterByExcludeKeywords}：排除关键词分词精确匹配过滤</li>
  *   <li>{@link #reorderByRawScore}：跨库合并后按原始向量/BM25 分重排</li>
  * </ul>
  */
@@ -36,9 +32,6 @@ public class RerankOrchestrator {
 
     /** 精排提供者（本地 ONNX / 云端 DashScope 按配置分发） */
     private final Reranker reranker;
-
-    /** 中文分词服务，用于排除关键词的词级精确匹配（避免子串误杀） */
-    private final ChineseTokenizerService tokenizerService;
 
     /** 参数值读取器：读取精排融合权重等可热更参数 */
     private final ParamValueProvider paramValueProvider;
@@ -194,44 +187,6 @@ public class RerankOrchestrator {
      */
     private double scoreForThreshold(RankedResult result) {
         return result.getRerankScore() != null ? result.getRerankScore() : result.getScore();
-    }
-
-    /**
-     * <h3>排除关键词过滤</h3>
-     *
-     * <p>对片段分词后精确匹配排除词（避免子串误杀，如排除"Java"误杀"JavaScript"）。
-     * 若过滤后结果为空，则降级保留原始结果，避免全部剔除导致无内容可返回。</p>
-     *
-     * @param results         待过滤的检索结果
-     * @param excludeKeywords 排除关键词列表（null/空 表示不过滤）
-     * @return 过滤后的结果列表
-     */
-    public List<RankedResult> filterByExcludeKeywords(List<RankedResult> results, List<String> excludeKeywords) {
-        if (excludeKeywords == null || excludeKeywords.isEmpty() || results.isEmpty()) {
-            return results;
-        }
-        int beforeFilter = results.size();
-        List<RankedResult> filtered = results.stream()
-                .filter(rr -> {
-                    String text = rr.getSegment().text();
-                    List<String> segTokens = tokenizerService.tokenize(text, true);
-                    Set<String> tokenSet = new HashSet<>(segTokens);
-                    for (String exclude : excludeKeywords) {
-                        if (tokenSet.contains(exclude)) {
-                            return false;
-                        }
-                    }
-                    return true;
-                })
-                .collect(Collectors.toList());
-
-        // 降级：过滤后结果为空，保留原始结果并记录警告
-        if (filtered.isEmpty() && beforeFilter > 0) {
-            log.warn("排除关键词过滤导致所有片段被剔除({} -> 0)，降级保留原始结果", beforeFilter);
-            return results;
-        }
-        log.info("排除关键词过滤: {} -> {} 个片段", beforeFilter, filtered.size());
-        return filtered;
     }
 
     /**

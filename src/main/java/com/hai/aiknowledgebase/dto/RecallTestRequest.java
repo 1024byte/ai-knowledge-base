@@ -95,10 +95,6 @@ public class RecallTestRequest {
     @Builder.Default
     private String rerankStage = "fuse_rerank";
 
-    /** 排除关键词列表，空 = 不过滤；与智慧问答生产链路的排除词过滤保持一致 */
-    @Builder.Default
-    private List<String> excludeKeywords = new ArrayList<>();
-
     /**
      * 是否返回父块视图：true 时按父块对最终结果分组，并附带同父块下未被召回的兄弟切片。
      * <p>默认 false，评测链路不传该字段，避免额外的父块与兄弟切片查询开销。</p>

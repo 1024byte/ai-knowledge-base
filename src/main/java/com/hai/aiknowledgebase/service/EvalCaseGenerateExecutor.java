@@ -2,6 +2,7 @@ package com.hai.aiknowledgebase.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.hai.aiknowledgebase.common.VectorStatus;
 import com.hai.aiknowledgebase.entity.EvalCase;
 import com.hai.aiknowledgebase.entity.EvalDataset;
 import com.hai.aiknowledgebase.entity.EvalGenerateTask;
@@ -20,9 +21,11 @@ import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -81,8 +84,17 @@ public class EvalCaseGenerateExecutor {
         cancelFlags.computeIfAbsent(taskId, ignored -> new AtomicBoolean()).set(true);
     }
 
-    /** 取样计划：把文档展开成待处理的片段列表（供提交前校验与执行复用）。 */
-    public record Plan(List<WorkItem> items, int totalDocs, int skippedDocs) {
+    /**
+     * 取样计划：把文档展开成待处理的片段列表（供提交前校验与执行复用）。
+     *
+     * @param items          本轮待生成片段
+     * @param totalDocs      参与取样（含被跳过）的文档数
+     * @param skippedDocs    没有可用片段而被跳过的文档数
+     * @param excludedChunks 因已在该评测集现有 Case 中出过题而被排除的片段数
+     * @param expectedChunks 不考虑排除时本应取样的片段数，用于提示「剩余不足」
+     */
+    public record Plan(List<WorkItem> items, int totalDocs, int skippedDocs,
+                       int excludedChunks, int expectedChunks) {
     }
 
     /** 单个待生成片段。 */
@@ -92,11 +104,16 @@ public class EvalCaseGenerateExecutor {
     /**
      * 生成取样计划：文档 → 均匀取样片段。
      *
-     * @param kbId        文档所属知识库
-     * @param documentIds 指定文档；为空则用该 KB 下全部已切片文档
+     * <p>已在该评测集现有 Case 中作为证据出现过的片段会被排除，因此重复提交本任务
+     * 是在「还没出过题」的片段上继续补充，而不是对同一片段重复出题。
+     * 排除后仍按均匀步长取样，保证继续覆盖文档剩余部分。</p>
+     *
+     * @param kbId         文档所属知识库
+     * @param datasetId    目标评测集，用于读取已出过题的片段
+     * @param documentIds  指定文档；为空则用该 KB 下全部已切片文档
      * @param chunksPerDoc 每个文档取样片段数
      */
-    public Plan plan(Long kbId, List<Long> documentIds, int chunksPerDoc) {
+    public Plan plan(Long kbId, Long datasetId, List<Long> documentIds, int chunksPerDoc) {
         List<KnowledgeDocument> docs;
         if (documentIds == null || documentIds.isEmpty()) {
             docs = documentMapper.selectList(new LambdaQueryWrapper<KnowledgeDocument>()
@@ -110,15 +127,29 @@ public class EvalCaseGenerateExecutor {
             }
         }
 
+        Set<Long> covered = coveredChunkIds(datasetId);
         List<WorkItem> items = new ArrayList<>();
         int skippedDocs = 0;
+        int excludedChunks = 0;
+        int expectedChunks = 0;
         for (KnowledgeDocument doc : docs) {
             List<KnowledgeDocumentChunk> allChunks = chunkMapper.selectList(
                     new LambdaQueryWrapper<KnowledgeDocumentChunk>()
                             .eq(KnowledgeDocumentChunk::getDocumentId, doc.getId())
                             .eq(KnowledgeDocumentChunk::getEnabled, true)
+                            // 只取已向量化完成的切片：未完成的切片检索不到，生成的题必然未命中
+                            .eq(KnowledgeDocumentChunk::getVectorStatus, VectorStatus.CHUNK_COMPLETED)
                             .orderByAsc(KnowledgeDocumentChunk::getChunkIndex));
             if (allChunks.isEmpty()) {
+                skippedDocs++;
+                continue;
+            }
+            expectedChunks += Math.min(allChunks.size(), chunksPerDoc);
+            int before = allChunks.size();
+            allChunks.removeIf(chunk -> covered.contains(chunk.getId()));
+            excludedChunks += before - allChunks.size();
+            if (allChunks.isEmpty()) {
+                // 该文档的可用片段全部出过题，等同于无可取样内容
                 skippedDocs++;
                 continue;
             }
@@ -126,7 +157,35 @@ public class EvalCaseGenerateExecutor {
                 items.add(new WorkItem(doc.getId(), chunk));
             }
         }
-        return new Plan(items, docs.size(), skippedDocs);
+        return new Plan(items, docs.size(), skippedDocs, excludedChunks, expectedChunks);
+    }
+
+    /** 该评测集现有 Case 已作为证据片段使用的 ID 集合。 */
+    private Set<Long> coveredChunkIds(Long datasetId) {
+        if (datasetId == null) {
+            return Set.of();
+        }
+        List<EvalCase> cases = caseMapper.selectList(new LambdaQueryWrapper<EvalCase>()
+                .select(EvalCase::getRelevantChunkIds)
+                .eq(EvalCase::getDatasetId, datasetId)
+                .eq(EvalCase::getIsDeleted, 0));
+        Set<Long> ids = new HashSet<>();
+        for (EvalCase evalCase : cases) {
+            if (evalCase.getRelevantChunkIds() != null) {
+                ids.addAll(evalCase.getRelevantChunkIds());
+            }
+        }
+        return ids;
+    }
+
+    /** 自动生成的 Case 统一带 auto-generated 标签；题型存在时追加为第二个标签。 */
+    private List<String> buildTags(String type) {
+        List<String> tags = new ArrayList<>(2);
+        tags.add("auto-generated");
+        if (type != null && !type.isBlank()) {
+            tags.add(type);
+        }
+        return tags;
     }
 
     /** 从全量 chunk 中均匀取样，保证覆盖文档各部分。 */
@@ -180,10 +239,11 @@ public class EvalCaseGenerateExecutor {
             }
             int perDoc = task.getChunksPerDoc() == null ? 5 : task.getChunksPerDoc();
             int perChunk = task.getQuestionsPerChunk() == null ? 2 : task.getQuestionsPerChunk();
-            Plan plan = plan(dataset.getKbId(), task.getDocumentIds(), perDoc);
+            Plan plan = plan(dataset.getKbId(), task.getDatasetId(), task.getDocumentIds(), perDoc);
 
             int generated = 0;
             int skippedChunks = 0;
+            int filteredCases = 0;
             int processed = 0;
             List<WorkItem> items = plan.items();
 
@@ -194,40 +254,51 @@ public class EvalCaseGenerateExecutor {
                     break;
                 }
                 int end = Math.min(start + LLM_PARALLELISM, items.size());
-                List<CompletableFuture<List<String>>> batch = new ArrayList<>(end - start);
+                List<CompletableFuture<List<EvalCaseGenerator.GeneratedCase>>> batch = new ArrayList<>(end - start);
                 for (int i = start; i < end; i++) {
                     WorkItem item = items.get(i);
-                    batch.add(CompletableFuture.supplyAsync(() -> caseGenerator.generateQuestions(
+                    batch.add(CompletableFuture.supplyAsync(() -> caseGenerator.generateCases(
                             item.chunk(), perChunk, dataset.getKbId(), String.valueOf(task.getDatasetId())),
                             llmExecutor));
                 }
                 for (int i = start; i < end; i++) {
-                    List<String> questions;
+                    List<EvalCaseGenerator.GeneratedCase> cases;
                     try {
-                        questions = batch.get(i - start).join();
+                        cases = batch.get(i - start).join();
                     } catch (Exception e) {
                         log.warn("生成问答对失败: taskId={}, chunkId={}, error={}",
                                 taskId, items.get(i).chunk().getId(), e.getMessage());
-                        questions = List.of();
+                        cases = List.of();
                     }
                     processed++;
-                    if (questions.isEmpty()) {
-                        skippedChunks++;
-                    } else {
-                        WorkItem item = items.get(i);
-                        for (String q : questions) {
-                            caseMapper.insert(EvalCase.builder()
-                                    .datasetId(task.getDatasetId())
-                                    .query(q)
-                                    .relevantDocumentIds(List.of(item.documentId()))
-                                    .relevantChunkIds(List.of(item.chunk().getId()))
-                                    .tags(List.of("auto-generated"))
-                                    .sortOrder(0)
-                                    .createdAt(LocalDateTime.now())
-                                    .isDeleted(0)
-                                    .build());
-                            generated++;
+                    WorkItem item = items.get(i);
+                    int inserted = 0;
+                    for (EvalCaseGenerator.GeneratedCase candidate : cases) {
+                        // 关键词泄露质检：问题照抄原文会被 BM25 直接命中，导致检索指标虚高
+                        EvalCaseQualityChecker.Result quality =
+                                EvalCaseQualityChecker.check(candidate.question(), item.chunk().getText());
+                        if (quality.rejected()) {
+                            filteredCases++;
+                            log.info("Case 质检未通过已丢弃: chunkId={}, question={}, reason={}",
+                                    item.chunk().getId(), candidate.question(), quality.reason());
+                            continue;
                         }
+                        caseMapper.insert(EvalCase.builder()
+                                .datasetId(task.getDatasetId())
+                                .query(candidate.question())
+                                .relevantDocumentIds(List.of(item.documentId()))
+                                .relevantChunkIds(List.of(item.chunk().getId()))
+                                .referenceAnswer(candidate.answer())
+                                .tags(buildTags(candidate.type()))
+                                .sortOrder(0)
+                                .createdAt(LocalDateTime.now())
+                                .isDeleted(0)
+                                .build());
+                        inserted++;
+                        generated++;
+                    }
+                    if (inserted == 0) {
+                        skippedChunks++;
                     }
                     updateProgress(taskId, processed, generated, skippedChunks);
                 }
@@ -252,8 +323,8 @@ public class EvalCaseGenerateExecutor {
                         .eq(EvalGenerateTask::getId, taskId)
                         .ne(EvalGenerateTask::getState, "CANCELED"));
             }
-            log.info("Case 自动生成完成: taskId={}, state={}, generated={}, processed={}/{}",
-                    taskId, finished.getState(), generated, processed, items.size());
+            log.info("Case 自动生成完成: taskId={}, state={}, generated={}, filtered={}, processed={}/{}",
+                    taskId, finished.getState(), generated, filteredCases, processed, items.size());
         } catch (Exception e) {
             log.error("Case 自动生成失败: taskId={}", taskId, e);
             EvalGenerateTask failed = new EvalGenerateTask();

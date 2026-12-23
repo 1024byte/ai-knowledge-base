@@ -22,8 +22,9 @@ class EvalMetricsCalculatorTest {
         assertThat(metrics.hitAtK().get("3")).isTrue();
         assertThat(metrics.recallAt(3)).isEqualTo(0.5);
         assertThat(metrics.recallAt(5)).isEqualTo(1.0);
-        assertThat(metrics.precisionAtK().get("3")).isEqualTo(0.5);
-        assertThat(metrics.precisionAtK().get("5")).isEqualTo(0.6667);
+        // Precision 分母固定为 K：K=3 时 1 个相关 / 3；K=5 时 2 个相关 / 5
+        assertThat(metrics.precisionAtK().get("3")).isEqualTo(0.3333);
+        assertThat(metrics.precisionAtK().get("5")).isEqualTo(0.4);
         assertThat(metrics.mrr()).isEqualTo(0.5);
         assertThat(metrics.ndcgAt(10)).isBetween(0.0, 1.0);
         assertThat(metrics.retrievedScores()).containsExactly(3.0, 1.0, 1.0, 2.0);
@@ -71,21 +72,20 @@ class EvalMetricsCalculatorTest {
                 response(2L, 1L), List.of(1L));
 
         EvalMetricsSummary summary = EvalMetricsCalculator.aggregate(
-                List.of(first, second), List.of(100L, 300L), 1, 2);
+                List.of(first, second), List.of(100L, 300L), 2);
 
         assertThat(summary.getHitRate().get("1")).isEqualTo(0.5);
         assertThat(summary.getMrr()).isEqualTo(0.75);
         assertThat(summary.getAvgMs()).isEqualTo(200L);
         assertThat(summary.getP50Ms()).isEqualTo(100L);
         assertThat(summary.getP95Ms()).isEqualTo(300L);
-        assertThat(summary.getRewriteAppliedRate()).isEqualTo(0.5);
         assertThat(summary.getSuccessCount()).isEqualTo(2);
         assertThat(summary.getFailedCount()).isEqualTo(2);
     }
 
     @Test
     void aggregateReturnsNullWhenNoCaseSucceeded() {
-        assertThat(EvalMetricsCalculator.aggregate(List.of(), List.of(), 0, 3)).isNull();
+        assertThat(EvalMetricsCalculator.aggregate(List.of(), List.of(), 3)).isNull();
     }
 
     @Test
@@ -127,8 +127,8 @@ class EvalMetricsCalculatorTest {
                 List.of(11L));
 
         EvalMetricsSummary summary = EvalMetricsCalculator.aggregateWithChunk(
-                List.of(first, second), List.of(chunk), List.of(100L, 200L),
-                0, 0, 0, Map.of(), Map.of(), 0);
+                List.of(first, second), List.of(chunk), List.of(), List.of(100L, 200L),
+                2, 0, 0, Map.of(), 0);
 
         assertThat(summary.getChunkAnnotatedCount()).isEqualTo(1);
         assertThat(summary.getDocumentLevelCount()).isEqualTo(1);

@@ -67,9 +67,10 @@ public class EvalComparisonService {
 
         Level level = resolveLevel(current.getMetricsSummary(), baselineRun.getMetricsSummary());
         Level diagnosticLevel = diagnosticLevel(level);
+        int sampleSize = sampleSize(current, level);
         List<String> warnings = buildWarnings(current, baselineRun, baseline, level);
         List<EvalMetricDiffVO> metrics = buildMetricDiffs(
-                current.getMetricsSummary(), baselineRun.getMetricsSummary(), level);
+                current.getMetricsSummary(), baselineRun.getMetricsSummary(), level, sampleSize);
         // 主口径附带上层更严格的对照口径：内容级 → 切片级 → 文档级，
         // 用于区分「重叠副本命中」与「根本没召回到」
         List<EvalMetricDiffVO> diagnosticMetrics = buildDiagnosticMetrics(
@@ -77,8 +78,7 @@ public class EvalComparisonService {
         // 阶段耗时对比：定位性能变化来自重排、向量召回还是关键词召回
         List<EvalMetricDiffVO> stageMetrics = buildStageMetrics(
                 current.getMetricsSummary(), baselineRun.getMetricsSummary());
-        VerdictResult verdict = buildVerdict(metrics);
-        int sampleSize = sampleSize(current, level);
+        VerdictResult verdict = buildVerdict(metrics, sampleSize);
         String confidence = confidence(sampleSize);
         List<EvalPriorityVO> priorities = buildPriorities(metrics, diagnosticMetrics, confidence, level);
         EvalCaseDiffVO caseDiff = buildCaseDiff(currentRunId, baselineRun.getId(), level);
@@ -262,7 +262,6 @@ public class EvalComparisonService {
         addDiff(diffs, "maxCandidates", current.getMaxCandidates(), baseline.getMaxCandidates());
         addDiff(diffs, "topN", current.getTopN(), baseline.getTopN());
         addDiff(diffs, "enableRewrite", current.getEnableRewrite(), baseline.getEnableRewrite());
-        addDiff(diffs, "excludeKeywords", current.getExcludeKeywords(), baseline.getExcludeKeywords());
         return String.join("、", diffs);
     }
 
@@ -273,10 +272,10 @@ public class EvalComparisonService {
     }
 
     private List<EvalMetricDiffVO> buildMetricDiffs(EvalMetricsSummary current, EvalMetricsSummary baseline,
-                                                    Level level) {
+                                                    Level level, int sampleSize) {
         List<EvalMetricDiffVO> diffs = new ArrayList<>();
         for (MetricDef def : EvalMetricRegistry.metrics()) {
-            EvalMetricDiffVO diff = toDiff(def, current, baseline, level, true);
+            EvalMetricDiffVO diff = toDiff(def, current, baseline, level, true, sampleSize);
             if (diff != null) {
                 diffs.add(diff);
             }
@@ -338,7 +337,7 @@ public class EvalComparisonService {
             if (!def.supportsChunk()) {
                 continue;
             }
-            EvalMetricDiffVO diff = toDiff(def, current, baseline, diagnosticLevel, false);
+            EvalMetricDiffVO diff = toDiff(def, current, baseline, diagnosticLevel, false, 0);
             if (diff != null) {
                 diffs.add(diff);
             }
@@ -352,7 +351,7 @@ public class EvalComparisonService {
      * @param scored 是否参与结论计算，false 表示仅供对照，不做异常判定
      */
     private EvalMetricDiffVO toDiff(MetricDef def, EvalMetricsSummary current, EvalMetricsSummary baseline,
-                                    Level level, boolean scored) {
+                                    Level level, boolean scored, int sampleSize) {
         Double currentValue = def.extractorFor(level).apply(current);
         Double baselineValue = def.extractorFor(level).apply(baseline);
         if (currentValue == null && baselineValue == null) {
@@ -373,11 +372,11 @@ public class EvalComparisonService {
                 .betterWhen(def.betterWhen().name())
                 .unit(def.unit().name())
                 .level(level.name())
-                .anomaly(scored && isAnomaly(def, diff, changeRate, level))
+                .anomaly(scored && isAnomaly(def, diff, changeRate, level, sampleSize))
                 .build();
     }
 
-    private VerdictResult buildVerdict(List<EvalMetricDiffVO> metrics) {
+    private VerdictResult buildVerdict(List<EvalMetricDiffVO> metrics, int sampleSize) {
         double score = 0;
         boolean hasWeighted = false;
         boolean hasCriticalRegression = false;
@@ -394,7 +393,10 @@ public class EvalComparisonService {
                 hasCriticalRegression = true;
             }
         }
-        double stable = paramValueProvider.getDouble("eval.compare.stableScore", 0.01);
+        // 持平带至少覆盖「一条 Case 翻转」带来的分数变化，避免小样本下单条 Case 抖动就翻转结论
+        double configured = paramValueProvider.getDouble("eval.compare.stableScore", 0.01);
+        double caseResolution = sampleSize > 0 ? maxWeightedRatioWeight() / sampleSize : 0;
+        double stable = Math.max(configured, caseResolution);
         String verdict;
         if (!hasWeighted) {
             verdict = "UNKNOWN";
@@ -544,7 +546,7 @@ public class EvalComparisonService {
         return diff > 0 ? "UP" : "DOWN";
     }
 
-    private boolean isAnomaly(MetricDef def, Double diff, Double changeRate, Level level) {
+    private boolean isAnomaly(MetricDef def, Double diff, Double changeRate, Level level, int sampleSize) {
         String thresholdKey = def.thresholdKeyFor(level);
         if (thresholdKey == null || diff == null) {
             return false;
@@ -553,7 +555,18 @@ public class EvalComparisonService {
         if (def.unit() == Unit.MS) {
             return changeRate != null && Math.abs(changeRate) >= threshold;
         }
-        return Math.abs(diff) >= threshold;
+        // 比率型：阈值不低于「一条 Case 的粒度」，避免小样本下单条 Case 抖动触发异常
+        double resolution = sampleSize > 0 ? 1.0 / sampleSize : 0;
+        return Math.abs(diff) >= Math.max(threshold, resolution);
+    }
+
+    /** 有权重的比率型指标最大权重，用于换算「一条 Case 翻转」对应的总分变化。 */
+    private double maxWeightedRatioWeight() {
+        return EvalMetricRegistry.metrics().stream()
+                .filter(def -> def.weight() > 0 && def.unit() == Unit.RATIO)
+                .mapToDouble(MetricDef::weight)
+                .max()
+                .orElse(0);
     }
 
     private boolean isBetter(MetricDef def, String direction) {
@@ -583,14 +596,23 @@ public class EvalComparisonService {
      * <p>切片级口径只统计带证据切片标注的成功 Case，若沿用成功 Case 总数会把置信度算虚高。</p>
      */
     private int sampleSize(EvalRun run, Level level) {
+        EvalMetricsSummary summary = run.getMetricsSummary();
         if (level == Level.CHUNK || level == Level.CONTENT) {
-            return chunkCount(run.getMetricsSummary());
+            return chunkCount(summary);
+        }
+        // 文档级只统计正样本：负样本不参与检索指标，计入分母会虚增置信度
+        if (summary != null) {
+            int positives = (summary.getChunkAnnotatedCount() == null ? 0 : summary.getChunkAnnotatedCount())
+                    + (summary.getDocumentLevelCount() == null ? 0 : summary.getDocumentLevelCount());
+            if (positives > 0) {
+                return positives;
+            }
         }
         if (run.getSuccessCount() != null) {
             return run.getSuccessCount();
         }
-        return run.getMetricsSummary() == null || run.getMetricsSummary().getSuccessCount() == null
-                ? 0 : run.getMetricsSummary().getSuccessCount();
+        return summary == null || summary.getSuccessCount() == null
+                ? 0 : summary.getSuccessCount();
     }
 
     private String confidence(int sampleSize) {

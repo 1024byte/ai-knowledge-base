@@ -6,9 +6,6 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
-import java.util.ArrayList;
-import java.util.List;
-
 /**
  * 评测运行配置快照。
  *
@@ -64,7 +61,6 @@ public class EvalRunConfig {
     /** 是否启用生成层评测：检索后调用 LLM 生成答案并计算答案覆盖率 */
     private Boolean enableAnswerGeneration;
 
-    /** 排除关键词 */
-    @Builder.Default
-    private List<String> excludeKeywords = new ArrayList<>();
+    /** 是否启用系统级拒答判定：证据不足时不调用 LLM，直接返回拒答文案 */
+    private Boolean enableRefusal;
 }

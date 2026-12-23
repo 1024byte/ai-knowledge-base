@@ -141,6 +141,6 @@ class EvalAblationServiceTest {
                 .enableRerank(enableRerank).rerankStage("fuse_rerank")
                 .rerankMaxDocs(enableRerank ? 15 : null).rerankThreshold(-10D)
                 .candidateMultiplier(3).maxCandidates(100)
-                .enableRewrite(false).excludeKeywords(List.of()).build();
+                .enableRewrite(false).build();
     }
 }

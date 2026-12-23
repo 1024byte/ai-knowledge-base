@@ -27,6 +27,9 @@ import com.hai.aiknowledgebase.mapper.EvalRunCaseMapper;
 import com.hai.aiknowledgebase.mapper.EvalRunMapper;
 import com.hai.aiknowledgebase.mapper.KnowledgeBaseMapper;
 import com.hai.aiknowledgebase.mapper.KnowledgeDocumentChunkMapper;
+import com.hai.aiknowledgebase.dto.eval.EvalReferenceDraftRequest;
+import com.hai.aiknowledgebase.dto.eval.EvalReferenceDraftVO;
+import dev.langchain4j.data.segment.TextSegment;
 import com.hai.aiknowledgebase.mapper.KnowledgeDocumentMapper;
 import com.hai.aiknowledgebase.mapper.UserMapper;
 import com.hai.aiknowledgebase.mapper.handler.JsonbTypeHandler;
@@ -76,6 +79,7 @@ public class EvalDatasetService {
     private final UserMapper userMapper;
     private final KbPermissionService kbPermissionService;
     private final EvalCaseGenerateExecutor generateExecutor;
+    private final EvalAnswerGenerator answerGenerator;
 
     private final ObjectMapper objectMapper = JsonbTypeHandler.mapper();
 
@@ -236,7 +240,8 @@ public class EvalDatasetService {
     @Transactional
     public Long addCase(Long datasetId, EvalCaseRequest request) {
         EvalDataset dataset = requireDataset(datasetId);
-        validateCase(dataset, request.getQuery(), request.getRelevantDocumentIds());
+        List<String> tags = request.getTags() == null ? List.of() : request.getTags();
+        validateCase(dataset, request.getQuery(), request.getRelevantDocumentIds(), tags);
         validateChunkIds(request.getRelevantDocumentIds(), request.getRelevantChunkIds());
         EvalCase evalCase = EvalCase.builder()
                 .datasetId(datasetId)
@@ -244,7 +249,7 @@ public class EvalDatasetService {
                 .relevantDocumentIds(request.getRelevantDocumentIds())
                 .relevantChunkIds(normalizeIds(request.getRelevantChunkIds()))
                 .referenceAnswer(request.getReferenceAnswer())
-                .tags(request.getTags() == null ? List.of() : request.getTags())
+                .tags(tags)
                 .sortOrder(request.getSortOrder() == null ? 0 : request.getSortOrder())
                 .createdAt(LocalDateTime.now())
                 .isDeleted(0)
@@ -266,7 +271,8 @@ public class EvalDatasetService {
         for (int i = 0; i < requests.size(); i++) {
             EvalCaseRequest request = requests.get(i);
             try {
-                validateCase(dataset, request.getQuery(), request.getRelevantDocumentIds());
+                List<String> tags = request.getTags() == null ? List.of() : request.getTags();
+                validateCase(dataset, request.getQuery(), request.getRelevantDocumentIds(), tags);
                 validateChunkIds(request.getRelevantDocumentIds(), request.getRelevantChunkIds());
                 caseMapper.insert(EvalCase.builder()
                         .datasetId(datasetId)
@@ -274,7 +280,7 @@ public class EvalDatasetService {
                         .relevantDocumentIds(request.getRelevantDocumentIds())
                         .relevantChunkIds(normalizeIds(request.getRelevantChunkIds()))
                         .referenceAnswer(request.getReferenceAnswer())
-                        .tags(request.getTags() == null ? List.of() : request.getTags())
+                        .tags(tags)
                         .sortOrder(request.getSortOrder() == null ? 0 : request.getSortOrder())
                         .createdAt(LocalDateTime.now())
                         .isDeleted(0)
@@ -306,7 +312,8 @@ public class EvalDatasetService {
             evalCase.setQuery(request.getQuery().trim());
         }
         if (request.getRelevantDocumentIds() != null) {
-            validateCase(dataset, evalCase.getQuery(), request.getRelevantDocumentIds());
+            List<String> tags = request.getTags() != null ? request.getTags() : evalCase.getTags();
+            validateCase(dataset, evalCase.getQuery(), request.getRelevantDocumentIds(), tags);
             evalCase.setRelevantDocumentIds(request.getRelevantDocumentIds());
         }
         if (request.getRelevantChunkIds() != null) {
@@ -373,16 +380,22 @@ public class EvalDatasetService {
             JsonNode node = root.get(i);
             String query = node.path("query").asText(null);
             try {
-                List<Long> docIds = resolveDocumentIds(dataset, node, problems);
-                validateCase(dataset, query, docIds);
                 List<Long> chunkIds = readLongList(node.path("relevant_chunk_ids"));
+                List<Long> docIds = resolveDocumentIds(dataset, node, problems);
+                // 只给了证据切片时，自动反推所属文档，避免多跳/对比型导入必须手写文档 ID
+                if (docIds.isEmpty() && !chunkIds.isEmpty()) {
+                    docIds = deriveDocumentIdsFromChunks(chunkIds);
+                }
+                List<String> tags = readStringList(node.path("tags"));
+                validateCase(dataset, query, docIds, tags);
                 validateChunkIds(docIds, chunkIds);
                 caseMapper.insert(EvalCase.builder()
                         .datasetId(datasetId)
                         .query(query.trim())
                         .relevantDocumentIds(docIds)
                         .relevantChunkIds(normalizeIds(chunkIds))
-                        .tags(readStringList(node.path("tags")))
+                        .referenceAnswer(node.path("reference_answer").asText(null))
+                        .tags(tags)
                         .sortOrder(node.path("sort_order").asInt(0))
                         .createdAt(LocalDateTime.now())
                         .isDeleted(0)
@@ -431,6 +444,7 @@ public class EvalDatasetService {
                             .filter(Objects::nonNull)
                             .collect(Collectors.toList()));
             row.put("tags", c.getTags() == null ? List.of() : c.getTags());
+            row.put("reference_answer", c.getReferenceAnswer());
             row.put("sort_order", c.getSortOrder());
             rows.add(row);
         }
@@ -472,8 +486,12 @@ public class EvalDatasetService {
 
         List<Long> docIds = documentIds == null ? List.of()
                 : new ArrayList<>(new LinkedHashSet<>(documentIds));
-        EvalCaseGenerateExecutor.Plan plan = generateExecutor.plan(dataset.getKbId(), docIds, perDoc);
+        EvalCaseGenerateExecutor.Plan plan = generateExecutor.plan(dataset.getKbId(), datasetId, docIds, perDoc);
         if (plan.items().isEmpty()) {
+            if (plan.excludedChunks() > 0) {
+                throw new BusinessException(400, "所选文档的 " + plan.excludedChunks()
+                        + " 个可用片段都已在现有 Case 中出过题，请更换文档或重新切片后再生成");
+            }
             throw new BusinessException(400, "所选文档尚未切片，无法生成");
         }
         if (plan.items().size() > EvalCaseGenerateExecutor.MAX_TOTAL_CHUNKS) {
@@ -508,9 +526,16 @@ public class EvalDatasetService {
             markGenerateTaskFailed(task.getId(), "生成任务提交被拒绝");
             throw new BusinessException(500, "生成任务提交失败，请稍后重试");
         }
-        log.info("已提交 Case 生成任务: taskId={}, datasetId={}, chunks={}",
-                task.getId(), datasetId, plan.items().size());
-        return Map.of("taskId", task.getId());
+        log.info("已提交 Case 生成任务: taskId={}, datasetId={}, chunks={}, 已出题跳过={}",
+                task.getId(), datasetId, plan.items().size(), plan.excludedChunks());
+        Map<String, Object> result = new HashMap<>();
+        result.put("taskId", task.getId());
+        if (plan.items().size() < plan.expectedChunks()) {
+            // 剩余未出题片段不足：任务照常执行，但要明确告知本轮实际取样数
+            result.put("notice", "已跳过 " + plan.excludedChunks() + " 个先前出过题的片段，本轮仅处理 "
+                    + plan.items().size() + " 个片段（未出题片段已取样完）");
+        }
+        return result;
     }
 
     /** 查询生成任务进度（前端轮询）。 */
@@ -607,6 +632,17 @@ public class EvalDatasetService {
         return new ArrayList<>(ids);
     }
 
+    /** 由证据切片反推所属文档 ID（导入时未显式提供 relevant_document_ids 时使用）。 */
+    private List<Long> deriveDocumentIdsFromChunks(List<Long> chunkIds) {
+        List<KnowledgeDocumentChunk> chunks = chunkMapper.selectBatchIds(chunkIds);
+        return chunks.stream()
+                .filter(Objects::nonNull)
+                .map(KnowledgeDocumentChunk::getDocumentId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .toList();
+    }
+
     private List<String> readStringList(JsonNode node) {
         if (!node.isArray()) {
             return List.of();
@@ -656,12 +692,18 @@ public class EvalDatasetService {
         }
     }
 
-    private void validateCase(EvalDataset dataset, String query, List<Long> relevantDocumentIds) {
+    private void validateCase(EvalDataset dataset, String query, List<Long> relevantDocumentIds,
+                              List<String> tags) {
         if (query == null || query.isBlank()) {
             throw new BusinessException(400, "参数校验失败：query 不能为空");
         }
         if (relevantDocumentIds == null || relevantDocumentIds.isEmpty()) {
-            throw new BusinessException(400, "参数校验失败：relevantDocumentIds 至少 1 个相关文档");
+            // 负样本（文档中本无答案）允许不标注相关文档，用于评估系统级拒答
+            if (isNegativeCase(tags)) {
+                return;
+            }
+            throw new BusinessException(400, "参数校验失败：relevantDocumentIds 至少 1 个相关文档"
+                    + "（负样本请打 " + NO_ANSWER_TAG + " 标签）");
         }
         List<KnowledgeDocument> docs = documentMapper.selectBatchIds(relevantDocumentIds);
         long valid = docs.stream()
@@ -671,6 +713,80 @@ public class EvalDatasetService {
         if (valid != relevantDocumentIds.size()) {
             throw new BusinessException(400, "参数校验失败：相关文档必须属于该评测集知识库且未被删除");
         }
+    }
+
+    /** 负样本标签：文档中本无答案，期望系统拒答。 */
+    public static final String NO_ANSWER_TAG = "no-answer";
+
+    /** 是否为负样本 Case（标签含 no-answer，大小写不敏感）。 */
+    public static boolean isNegativeCase(List<String> tags) {
+        if (tags == null || tags.isEmpty()) {
+            return false;
+        }
+        return tags.stream().anyMatch(t -> t != null && NO_ANSWER_TAG.equalsIgnoreCase(t.trim()));
+    }
+
+    /**
+     * 基于证据切片生成标准答案草稿。
+     *
+     * <p>只返回文本不落库：由用户决定是否采用、编辑后再保存，
+     * 避免 LLM 草稿被直接当成人工标注真值。</p>
+     */
+    public EvalReferenceDraftVO generateReferenceDraft(Long datasetId, EvalReferenceDraftRequest request) {
+        EvalDataset dataset = requireDataset(datasetId);
+        if (request == null || request.getQuery() == null || request.getQuery().isBlank()) {
+            throw new BusinessException(400, "请先填写问题，再生成标准答案");
+        }
+        List<KnowledgeDocumentChunk> chunks = resolveDraftChunks(dataset, request);
+        if (chunks.isEmpty()) {
+            throw new BusinessException(400, "请先选择证据切片或相关文档，AI 生成需要依据");
+        }
+        List<TextSegment> segments = chunks.stream()
+                .map(chunk -> TextSegment.from(chunk.getText()))
+                .toList();
+        String draft = answerGenerator.generateReferenceDraft(request.getQuery().trim(), segments,
+                dataset.getKbId(), "reference-draft:dataset-" + datasetId);
+        if (draft == null || draft.isBlank()) {
+            throw new BusinessException(400, "标准答案生成失败，请稍后重试或手动填写");
+        }
+        return EvalReferenceDraftVO.builder().answer(draft.trim()).build();
+    }
+
+    /** 优先取标注的证据切片；未标注时退化为所关联文档的前若干切片。 */
+    private List<KnowledgeDocumentChunk> resolveDraftChunks(EvalDataset dataset,
+                                                            EvalReferenceDraftRequest request) {
+        List<Long> chunkIds = request.getRelevantChunkIds() == null
+                ? List.of()
+                : request.getRelevantChunkIds().stream()
+                        .filter(java.util.Objects::nonNull)
+                        .distinct()
+                        .limit(5)
+                        .toList();
+        List<KnowledgeDocumentChunk> chunks = chunkIds.isEmpty()
+                ? List.of()
+                : chunkMapper.selectBatchIds(chunkIds);
+        if (chunks.isEmpty() && request.getRelevantDocumentIds() != null
+                && !request.getRelevantDocumentIds().isEmpty()) {
+            chunks = chunkMapper.selectList(new LambdaQueryWrapper<KnowledgeDocumentChunk>()
+                    .in(KnowledgeDocumentChunk::getDocumentId, request.getRelevantDocumentIds())
+                    .orderByAsc(KnowledgeDocumentChunk::getId)
+                    .last("LIMIT 5"));
+        }
+        if (chunks.isEmpty()) {
+            return List.of();
+        }
+        // 只允许使用当前评测集所属知识库的切片，避免越权读取其他库内容
+        Set<Long> docIds = chunks.stream()
+                .map(KnowledgeDocumentChunk::getDocumentId)
+                .collect(java.util.stream.Collectors.toSet());
+        Set<Long> ownedDocIds = documentMapper.selectBatchIds(docIds).stream()
+                .filter(doc -> java.util.Objects.equals(doc.getKbId(), dataset.getKbId()))
+                .map(doc -> doc.getId())
+                .collect(java.util.stream.Collectors.toSet());
+        return chunks.stream()
+                .filter(chunk -> ownedDocIds.contains(chunk.getDocumentId()))
+                .filter(chunk -> chunk.getText() != null && !chunk.getText().isBlank())
+                .toList();
     }
 
     private EvalDataset requireDataset(Long id) {

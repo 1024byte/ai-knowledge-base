@@ -6,6 +6,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hai.aiknowledgebase.common.Role;
 import com.hai.aiknowledgebase.config.ThresholdsConfig;
+import com.hai.aiknowledgebase.dto.RecallTestResponse;
 import com.hai.aiknowledgebase.dto.eval.EvalMetricsSummary;
 import com.hai.aiknowledgebase.dto.eval.EvalRunCaseDetailVO;
 import com.hai.aiknowledgebase.dto.eval.EvalRunCaseVO;
@@ -33,12 +34,28 @@ import com.hai.aiknowledgebase.model.ModelConfigService;
 import com.hai.aiknowledgebase.security.SecurityUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.poi.ss.usermodel.BorderStyle;
+import org.apache.poi.ss.usermodel.Cell;
+import org.apache.poi.ss.usermodel.CellStyle;
+import org.apache.poi.ss.usermodel.DataValidation;
+import org.apache.poi.ss.usermodel.DataValidationConstraint;
+import org.apache.poi.ss.usermodel.DataValidationHelper;
+import org.apache.poi.ss.usermodel.FillPatternType;
+import org.apache.poi.ss.usermodel.Font;
+import org.apache.poi.ss.usermodel.HorizontalAlignment;
+import org.apache.poi.ss.usermodel.IndexedColors;
+import org.apache.poi.ss.usermodel.Row;
+import org.apache.poi.ss.usermodel.VerticalAlignment;
+import org.apache.poi.ss.util.CellRangeAddressList;
+import org.apache.poi.xssf.usermodel.XSSFSheet;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.DigestUtils;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -245,7 +262,7 @@ public class EvalRunService {
 
     public Map<String, Object> cases(Long runId, Integer page, Integer size,
                                      Boolean onlyMissed, Boolean onlyFailed, String tag) {
-        requireRun(runId);
+        EvalRun run = requireRun(runId);
         int pageNum = normalizePage(page);
         int pageSize = normalizeSize(size, 50);
         LambdaQueryWrapper<EvalRunCase> wrapper = caseQuery(runId);
@@ -253,7 +270,7 @@ public class EvalRunService {
             wrapper.isNotNull(EvalRunCase::getErrorMessage);
         }
         if (Boolean.TRUE.equals(onlyMissed)) {
-            wrapper.isNull(EvalRunCase::getFirstHitRank).isNull(EvalRunCase::getErrorMessage);
+            applyMissedFilter(wrapper, EvalMetricRegistry.levelOf(run.getMetricsSummary()));
         }
         addTagFilter(wrapper, tag);
         Page<EvalRunCase> entityPage = runCaseMapper.selectPage(new Page<>(pageNum, pageSize), wrapper);
@@ -261,6 +278,34 @@ public class EvalRunService {
                 .map(this::toCaseVO)
                 .collect(Collectors.toList());
         return pageResult(entityPage.getTotal(), records);
+    }
+
+    /**
+     * 「仅未命中」按当前主口径过滤。
+     *
+     * <p>主口径可能是内容级/切片级：若一律按文档级 {@code firstHitRank} 过滤，
+     * 「文档召回到了但证据段落没排上来」的 Case 会被漏掉，而这正是最需要排查的样本。</p>
+     */
+    private void applyMissedFilter(LambdaQueryWrapper<EvalRunCase> wrapper, EvalMetricRegistry.Level level) {
+        wrapper.isNull(EvalRunCase::getErrorMessage)
+                .ne(EvalRunCase::getHitLevel, "NEGATIVE");
+        if (level == EvalMetricRegistry.Level.CONTENT) {
+            // 有内容级数据的 Case 看内容级排名；未标注切片的 Case 回退文档级
+            wrapper.and(w -> w
+                    .and(c -> c.isNotNull(EvalRunCase::getContentHitAtK)
+                            .isNull(EvalRunCase::getContentFirstHitRank))
+                    .or(c -> c.isNull(EvalRunCase::getContentHitAtK)
+                            .isNull(EvalRunCase::getFirstHitRank)));
+        } else if (level == EvalMetricRegistry.Level.CHUNK) {
+            // 有切片标注的 Case 看切片级排名；其余回退文档级
+            wrapper.and(w -> w
+                    .and(c -> c.eq(EvalRunCase::getHitLevel, "CHUNK")
+                            .isNull(EvalRunCase::getChunkFirstHitRank))
+                    .or(c -> c.ne(EvalRunCase::getHitLevel, "CHUNK")
+                            .isNull(EvalRunCase::getFirstHitRank)));
+        } else {
+            wrapper.isNull(EvalRunCase::getFirstHitRank);
+        }
     }
 
     public EvalRunCaseDetailVO caseDetail(Long runId, Long caseId) {
@@ -292,20 +337,336 @@ public class EvalRunService {
 
     public byte[] exportCsv(Long runId) {
         requireRun(runId);
-        List<EvalRunCaseVO> cases = listAllCases(runId, null, null, null).stream()
-                .map(this::toCaseVO)
-                .toList();
+        List<EvalRunCase> cases = listAllCases(runId, null, null, null);
         StringBuilder csv = new StringBuilder("\uFEFF");
-        appendCsvRow(csv, "caseId", "query", "tags", "relevantDocumentIds", "hit", "firstHitRank",
-                "hit@1", "hit@3", "hit@5", "hit@10", "recall@5", "ndcg@10", "mrr", "totalMs",
-                "rewritePath", "rewrittenQuery", "errorMessage");
-        for (EvalRunCaseVO c : cases) {
-            appendCsvRow(csv, c.getCaseId(), c.getQuery(), join(c.getTags()), join(c.getRelevantDocumentIds()),
-                    c.getHit(), c.getFirstHitRank(), hitAt(c, "1"), hitAt(c, "3"), hitAt(c, "5"),
-                    hitAt(c, "10"), c.getRecallAt5(), c.getNdcgAt10(), c.getMrr(), c.getTotalMs(),
-                    c.getRewritePath(), c.getRewrittenQuery(), c.getErrorMessage());
+        List<String> header = new ArrayList<>(List.of("caseId", "query", "tags", "negative", "refused",
+                "refusalReason", "hitLevel", "hit", "firstHitRank", "hit@1", "hit@3", "hit@5", "hit@10",
+                "recall@5", "ndcg@10", "mrr", "totalMs", "rewritePath", "rewrittenQuery",
+                "referenceAnswer", "generatedAnswer", "retrievedCount"));
+        for (int i = 1; i <= EXPORT_TOP_N; i++) {
+            header.add("top" + i + "ChunkId");
+            header.add("top" + i + "Source");
+            header.add("top" + i + "Score");
+            header.add("top" + i + "RerankScore");
+            header.add("top" + i + "Content");
+        }
+        header.add("errorMessage");
+        appendCsvRow(csv, header.toArray());
+
+        for (EvalRunCase c : cases) {
+            List<Object> row = new ArrayList<>();
+            row.add(c.getCaseId());
+            row.add(c.getQuery());
+            row.add(join(c.getTags()));
+            row.add(EvalDatasetService.isNegativeCase(c.getTags()));
+            row.add(c.getRefused());
+            row.add(c.getRefusalReason());
+            row.add(c.getHitLevel());
+            row.add(c.getFirstHitRank() != null);
+            row.add(c.getFirstHitRank());
+            row.add(hitAt(c, "1"));
+            row.add(hitAt(c, "3"));
+            row.add(hitAt(c, "5"));
+            row.add(hitAt(c, "10"));
+            row.add(c.getRecallAt5());
+            row.add(c.getNdcgAt10());
+            row.add(c.getMrr());
+            row.add(c.getTotalMs());
+            row.add(c.getRewritePath());
+            row.add(c.getRewrittenQuery());
+            row.add(c.getReferenceAnswer());
+            row.add(c.getGeneratedAnswer());
+
+            List<RecallTestResponse.RecallResultItem> finalResults = finalResults(c);
+            row.add(finalResults.size());
+            for (int i = 0; i < EXPORT_TOP_N; i++) {
+                RecallTestResponse.RecallResultItem item = i < finalResults.size() ? finalResults.get(i) : null;
+                row.add(item == null ? null : item.getChunkId());
+                row.add(item == null ? null : item.getSource());
+                row.add(item == null ? null : item.getScore());
+                row.add(item == null ? null : item.getRerankScore());
+                row.add(item == null ? null : item.getContent());
+            }
+            row.add(c.getErrorMessage());
+            appendCsvRow(csv, row.toArray());
         }
         return csv.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** 导出评分底稿时附带的召回片段条数。 */
+    private static final int EXPORT_TOP_N = 5;
+
+    private List<RecallTestResponse.RecallResultItem> finalResults(EvalRunCase c) {
+        if (c.getResultSnapshot() == null || c.getResultSnapshot().getResults() == null
+                || c.getResultSnapshot().getResults().getFinalResults() == null) {
+            return List.of();
+        }
+        return c.getResultSnapshot().getResults().getFinalResults();
+    }
+
+    private Object hitAt(EvalRunCase c, String k) {
+        return c.getHitAtK() == null ? null : c.getHitAtK().get(k);
+    }
+
+    // ==================== 人工评分底稿（xlsx，双 Sheet） ====================
+
+    private static final String[] REVIEW_HEADERS = {
+            "序号", "caseId", "问题", "标签", "负样本", "标准答案", "模型答案",
+            "系统是否拒答", "拒答原因", "Hit@5", "首个命中排名", "MRR", "NDCG@10", "耗时(ms)",
+            "TopN 召回片段（编号 / 分数 / 精排分 / 来源 / 正文）",
+            "【人工】忠实度(0/1/2)", "【人工】引用准确性(0/1/2)", "【人工】拒答判定",
+            "【人工】否定型是否错误肯定", "备注"
+    };
+
+    /** 人工评分列起始下标：前 15 列由系统生成，后 5 列留给评分人 */
+    private static final int REVIEW_MANUAL_START = 15;
+
+    /**
+     * 导出人工评分底稿：Sheet1 为逐题证据 + 空白评分列，Sheet2 为评分标准与汇总公式。
+     * 用于答案级人工评估（忠实度 / 引用准确性 / 拒答判定），系统不落库评分结果。
+     *
+     * @param topN 附带召回片段条数，默认 5，取值限制 1~10；多跳/对比型建议 10
+     */
+    public byte[] exportReviewXlsx(Long runId, Integer topN) {
+        requireRun(runId);
+        int resolvedTopN = topN == null ? EXPORT_TOP_N : Math.max(1, Math.min(10, topN));
+        List<EvalRunCase> cases = listAllCases(runId, null, null, null);
+        try (XSSFWorkbook workbook = new XSSFWorkbook();
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            buildReviewSheet(workbook, cases, resolvedTopN);
+            buildGuideSheet(workbook);
+            workbook.write(out);
+            return out.toByteArray();
+        } catch (Exception e) {
+            log.error("导出评分底稿失败: runId={}", runId, e);
+            throw new BusinessException(500, "导出评分底稿失败：" + e.getMessage());
+        }
+    }
+
+    private void buildReviewSheet(XSSFWorkbook workbook, List<EvalRunCase> cases, int topN) {
+        XSSFSheet sheet = workbook.createSheet("评分表");
+        CellStyle headerStyle = headerStyle(workbook, IndexedColors.DARK_BLUE);
+        CellStyle manualHeaderStyle = headerStyle(workbook, IndexedColors.ORANGE);
+        CellStyle bodyStyle = bodyStyle(workbook);
+
+        Row header = sheet.createRow(0);
+        header.setHeightInPoints(32);
+        for (int i = 0; i < REVIEW_HEADERS.length; i++) {
+            Cell cell = header.createCell(i);
+            cell.setCellValue(i == 14
+                    ? "Top" + topN + " 召回片段（编号 / 分数 / 精排分 / 来源 / 正文）"
+                    : REVIEW_HEADERS[i]);
+            cell.setCellStyle(i >= REVIEW_MANUAL_START ? manualHeaderStyle : headerStyle);
+        }
+
+        int maxRow = Math.max(cases.size(), 1);
+        for (int i = 0; i < cases.size(); i++) {
+            EvalRunCase c = cases.get(i);
+            Row row = sheet.createRow(i + 1);
+            row.setHeightInPoints(110);
+            List<RecallTestResponse.RecallResultItem> finalResults = finalResults(c);
+
+            Object[] values = {
+                    i + 1,
+                    c.getCaseId(),
+                    c.getQuery(),
+                    join(c.getTags()),
+                    EvalDatasetService.isNegativeCase(c.getTags()) ? "是" : "否",
+                    c.getReferenceAnswer(),
+                    c.getGeneratedAnswer(),
+                    Boolean.TRUE.equals(c.getRefused()) ? "是" : "否",
+                    refusalReasonText(c.getRefusalReason()),
+                    "true".equalsIgnoreCase(String.valueOf(hitAt(c, "5"))) ? "是" : "否",
+                    c.getFirstHitRank(),
+                    c.getMrr(),
+                    c.getNdcgAt10(),
+                    c.getTotalMs(),
+                    buildReviewTopText(finalResults, topN)
+            };
+            for (int col = 0; col < values.length; col++) {
+                Cell cell = row.createCell(col);
+                writeReviewCell(cell, values[col]);
+                cell.setCellStyle(bodyStyle);
+            }
+            // 人工评分四列留空，仅套用边框与居中
+            for (int col = REVIEW_MANUAL_START; col < REVIEW_HEADERS.length; col++) {
+                Cell cell = row.createCell(col);
+                cell.setCellStyle(bodyStyle);
+            }
+        }
+
+        int[] widths = {6, 8, 40, 14, 8, 40, 50, 11, 16, 8, 10, 9, 10, 10, 110, 14, 16, 14, 18, 20};
+        for (int i = 0; i < widths.length; i++) {
+            sheet.setColumnWidth(i, widths[i] * 256);
+        }
+        sheet.createFreezePane(3, 1);
+
+        // 只允许 0/1/2 的整数评分，避免后续汇总公式取到非法值
+        addIntegerValidation(sheet, 15, 16, maxRow);
+        addListValidation(sheet, 17, maxRow, "正确拒答", "该拒不拒", "误拒", "不适用");
+        addListValidation(sheet, 18, maxRow, "是", "否", "不适用");
+    }
+
+    private void buildGuideSheet(XSSFWorkbook workbook) {
+        XSSFSheet sheet = workbook.createSheet("评分标准");
+        CellStyle titleStyle = headerStyle(workbook, IndexedColors.DARK_BLUE);
+        CellStyle bodyStyle = bodyStyle(workbook);
+
+        String[][] rows = {
+                {"项目", "取值", "判定标准", "备注"},
+                {"忠实度", "2", "全部事实性断言都能在召回片段中找到原文依据", "允许同义改写，不要求字面一致"},
+                {"忠实度", "1", "主结论有依据，但存在推断、外推或细节缺失", "如把两段内容合并推理得出结论"},
+                {"忠实度", "0", "至少一处事实性断言无依据，或与原文矛盾", "典型幻觉：数字、结论、条件被编造"},
+                {"引用准确性", "2", "每个 [n] 都指向能支撑该句的片段", "按内容比对，系统未保存 [n]→切片映射"},
+                {"引用准确性", "1", "部分引用错位、漏标，或指向的片段只部分支撑", ""},
+                {"引用准确性", "0", "引用与内容无关，或编号不存在/编造", ""},
+                {"拒答判定", "正确拒答", "负样本（负样本列为“是”）且系统拒答", ""},
+                {"拒答判定", "该拒不拒", "负样本但系统给出了答案", "对应系统能力缺口"},
+                {"拒答判定", "误拒", "正样本（负样本列为“否”）但系统拒答", "对应拒答阈值过严"},
+                {"拒答判定", "不适用", "正样本且系统正常作答", "无需计入拒答指标"},
+                {"否定型判定", "是", "文档明确说不支持/不包含，模型却给出了肯定答案", "仅否定型（negative-statement）题目填写"},
+                {"否定型判定", "否", "否定型题目，模型正确表达“不支持”", ""},
+                {"否定型判定", "不适用", "非否定型题目", "保持为空也可"},
+                {"", "", "", ""},
+                {"汇总公式", "忠实率", "=COUNTIF(P:P,2)/COUNTA(P:P)", "P 列为忠实度列"},
+                {"汇总公式", "平均忠实度", "=AVERAGE(P:P)", ""},
+                {"汇总公式", "引用准确率", "=COUNTIF(Q:Q,2)/COUNTA(Q:Q)", "Q 列为引用准确性列"},
+                {"汇总公式", "拒答准确率", "=COUNTIF(R:R,\"正确拒答\")/COUNTIF(E:E,\"是\")", "E 列为负样本列"},
+                {"汇总公式", "误拒率", "=COUNTIF(R:R,\"误拒\")/COUNTIF(E:E,\"否\")", ""},
+                {"汇总公式", "否定型误肯定率", "=COUNTIF(S:S,\"是\")/COUNTIF(S:S,\"否\")", "S 列为否定型判定列"},
+                {"", "", "", ""},
+                {"盲评建议", "隐藏系统指标列", "H~N 列（是否拒答、原因、Hit@5、排名、MRR、NDCG、耗时）", "避免评分人被系统结果引导"},
+                {"盲评建议", "双人独立评分", "两名评分人各自填写，分歧由第三人仲裁", "可按 (一致数/总数) 或 Cohen's Kappa 报告一致性"},
+                {"口径提醒", "TopN 片段", "多跳/对比型建议导出 Top10，避免第二证据落在 Top5 之外", "导出时可选 Top5 / Top10"},
+                {"口径提醒", "答案质量", "系统不再输出字面覆盖率，答案正确性以人工评分为准", "同义改写会让字面覆盖严重低估，堆砌上下文会虚高"},
+                {"口径提醒", "[n] 编号", "导出片段按检索排名排列，与答案中 [n] 可能不一致", "引用准确性按内容判断"},
+                {"口径提醒", "负样本", "评测集中 tags 含 no-answer 的 Case", "不参与 Hit/Recall/MRR/NDCG 统计"}
+        };
+
+        for (int i = 0; i < rows.length; i++) {
+            Row row = sheet.createRow(i);
+            row.setHeightInPoints(i == 0 ? 26 : 22);
+            for (int j = 0; j < rows[i].length; j++) {
+                Cell cell = row.createCell(j);
+                cell.setCellValue(rows[i][j]);
+                cell.setCellStyle(i == 0 ? titleStyle : bodyStyle);
+            }
+        }
+        sheet.setColumnWidth(0, 14 * 256);
+        sheet.setColumnWidth(1, 16 * 256);
+        sheet.setColumnWidth(2, 78 * 256);
+        sheet.setColumnWidth(3, 44 * 256);
+        sheet.createFreezePane(0, 1);
+    }
+
+    private CellStyle headerStyle(XSSFWorkbook workbook, IndexedColors color) {
+        CellStyle style = workbook.createCellStyle();
+        style.setFillForegroundColor(color.getIndex());
+        style.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+        style.setAlignment(HorizontalAlignment.CENTER);
+        style.setVerticalAlignment(VerticalAlignment.CENTER);
+        style.setWrapText(true);
+        style.setBorderBottom(BorderStyle.THIN);
+        style.setBorderTop(BorderStyle.THIN);
+        style.setBorderLeft(BorderStyle.THIN);
+        style.setBorderRight(BorderStyle.THIN);
+        Font font = workbook.createFont();
+        font.setBold(true);
+        font.setColor(IndexedColors.WHITE.getIndex());
+        style.setFont(font);
+        return style;
+    }
+
+    private CellStyle bodyStyle(XSSFWorkbook workbook) {
+        CellStyle style = workbook.createCellStyle();
+        style.setVerticalAlignment(VerticalAlignment.TOP);
+        style.setWrapText(true);
+        style.setBorderBottom(BorderStyle.THIN);
+        style.setBorderTop(BorderStyle.THIN);
+        style.setBorderLeft(BorderStyle.THIN);
+        style.setBorderRight(BorderStyle.THIN);
+        return style;
+    }
+
+    private void writeReviewCell(Cell cell, Object value) {
+        if (value == null) {
+            cell.setBlank();
+        } else if (value instanceof Number number) {
+            cell.setCellValue(number.doubleValue());
+        } else {
+            cell.setCellValue(safeCellText(String.valueOf(value)));
+        }
+    }
+
+    private String safeCellText(String text) {
+        if (text == null) {
+            return null;
+        }
+        return text.length() <= 32000 ? text : text.substring(0, 32000) + "…";
+    }
+
+    /** 前 N 条召回片段拼成单元格文本，便于逐句核对答案依据。多跳/对比型建议 N=10。 */
+    private String buildReviewTopText(List<RecallTestResponse.RecallResultItem> finalResults, int topN) {
+        if (finalResults.isEmpty()) {
+            return "（无召回结果）";
+        }
+        int limit = Math.min(finalResults.size(), topN);
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < limit; i++) {
+            RecallTestResponse.RecallResultItem item = finalResults.get(i);
+            text.append('[').append(i + 1).append("] ");
+            text.append("分数=").append(item.getScore() == null ? "-" : item.getScore());
+            text.append(" / 精排=").append(item.getRerankScore() == null ? "-" : item.getRerankScore());
+            text.append(" / 来源=").append(item.getSource() == null ? "-" : item.getSource());
+            text.append('\n');
+            text.append(item.getContent() == null ? "（空）" : item.getContent());
+            if (i < limit - 1) {
+                text.append("\n\n");
+            }
+        }
+        return safeCellText(text.toString());
+    }
+
+    private String refusalReasonText(String reason) {
+        if (reason == null) {
+            return "";
+        }
+        return switch (reason) {
+            case "NO_RESULT" -> "检索无结果";
+            case "TOO_FEW_EVIDENCE" -> "证据条数不足";
+            case "LOW_RERANK_SCORE" -> "精排置信度不足";
+            case "LOW_VECTOR_SCORE" -> "向量相似度不足";
+            default -> reason;
+        };
+    }
+
+    private void addIntegerValidation(XSSFSheet sheet, int firstCol, int lastCol, int lastRow) {
+        DataValidationHelper helper = sheet.getDataValidationHelper();
+        DataValidationConstraint constraint = helper.createIntegerConstraint(
+                DataValidationConstraint.OperatorType.BETWEEN, "0", "2");
+        DataValidation validation = helper.createValidation(
+                constraint, new CellRangeAddressList(1, Math.max(lastRow, 1), firstCol, firstCol));
+        validation.setShowErrorBox(true);
+        validation.setErrorStyle(DataValidation.ErrorStyle.STOP);
+        validation.createErrorBox("分值不合法", "请填写 0、1 或 2");
+        sheet.addValidationData(validation);
+        if (lastCol != firstCol) {
+            DataValidation second = helper.createValidation(
+                    constraint, new CellRangeAddressList(1, Math.max(lastRow, 1), lastCol, lastCol));
+            second.setShowErrorBox(true);
+            second.createErrorBox("分值不合法", "请填写 0、1 或 2");
+            sheet.addValidationData(second);
+        }
+    }
+
+    private void addListValidation(XSSFSheet sheet, int col, int lastRow, String... options) {
+        DataValidationHelper helper = sheet.getDataValidationHelper();
+        DataValidationConstraint constraint = helper.createExplicitListConstraint(options);
+        DataValidation validation = helper.createValidation(
+                constraint, new CellRangeAddressList(1, Math.max(lastRow, 1), col, col));
+        validation.setSuppressDropDownArrow(true);
+        validation.setShowErrorBox(true);
+        sheet.addValidationData(validation);
     }
 
     private EvalRunConfig normalizeConfig(EvalRunCreateRequest request) {
@@ -365,8 +726,7 @@ public class EvalRunService {
                 .topN(topN)
                 .enableRewrite(enableRewrite)
                 .enableAnswerGeneration(Boolean.TRUE.equals(request.getEnableAnswerGeneration()))
-                .excludeKeywords(request.getExcludeKeywords() == null
-                        ? List.of() : new ArrayList<>(request.getExcludeKeywords()))
+                .enableRefusal(Boolean.TRUE.equals(request.getEnableRefusal()))
                 .build();
     }
 
@@ -437,7 +797,9 @@ public class EvalRunService {
             wrapper.isNotNull(EvalRunCase::getErrorMessage);
         }
         if (Boolean.TRUE.equals(onlyMissed)) {
-            wrapper.isNull(EvalRunCase::getFirstHitRank).isNull(EvalRunCase::getErrorMessage);
+            wrapper.isNull(EvalRunCase::getFirstHitRank)
+                    .isNull(EvalRunCase::getErrorMessage)
+                    .ne(EvalRunCase::getHitLevel, "NEGATIVE");
         }
         addTagFilter(wrapper, tag);
         return runCaseMapper.selectList(wrapper);
@@ -616,7 +978,9 @@ public class EvalRunService {
                 .contentRecallAt5(c.getContentRecallAt5())
                 .contentNdcgAt10(c.getContentNdcgAt10())
                 .contentMrr(c.getContentMrr())
-                .answerRecall(c.getAnswerRecall())
+                .refused(c.getRefused())
+                .refusalReason(c.getRefusalReason())
+                .negative(EvalDatasetService.isNegativeCase(c.getTags()))
                 .totalMs(c.getTotalMs())
                 .rewriteMs(c.getRewriteMs())
                 .vectorMs(c.getVectorMs())
@@ -667,7 +1031,9 @@ public class EvalRunService {
                 .retrievedScores(c.getRetrievedScores())
                 .referenceAnswer(c.getReferenceAnswer())
                 .generatedAnswer(c.getGeneratedAnswer())
-                .answerRecall(c.getAnswerRecall())
+                .refused(c.getRefused())
+                .refusalReason(c.getRefusalReason())
+                .negative(EvalDatasetService.isNegativeCase(c.getTags()))
                 .resultSnapshot(c.getResultSnapshot())
                 .build();
     }

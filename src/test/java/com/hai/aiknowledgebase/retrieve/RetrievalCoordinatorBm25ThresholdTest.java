@@ -93,7 +93,7 @@ class RetrievalCoordinatorBm25ThresholdTest {
     private RetrievalTrace run(String strategy, double bm25Threshold) {
         return coordinator.retrieveWithTrace(
                 "query", strategy, 3, 0.3, bm25Threshold, Set.of(1L), null,
-                60, false, -4.5, null, 3, 100, 3, "fuse_rerank", 0);
+                60, false, -4.5, 3, 100, 3, "fuse_rerank", 0, 0);
     }
 
     private RankedResult result(String text, double score) {

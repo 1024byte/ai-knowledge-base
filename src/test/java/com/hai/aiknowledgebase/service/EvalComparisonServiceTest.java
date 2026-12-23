@@ -282,7 +282,6 @@ class EvalComparisonServiceTest {
                 .avgMs(1000L)
                 .p50Ms(1000L)
                 .p95Ms(1000L)
-                .rewriteAppliedRate(0.0)
                 .rewriteEffectiveRate(0.0)
                 .rewriteFallbackRate(0.0)
                 .successCount(chunkCount + documentLevelCount)
@@ -331,7 +330,6 @@ class EvalComparisonServiceTest {
                 .maxCandidates(100)
                 .topN(10)
                 .enableRewrite(false)
-                .excludeKeywords(List.of())
                 .build();
     }
 
@@ -346,7 +344,6 @@ class EvalComparisonServiceTest {
                 .avgMs(p95)
                 .p50Ms(p95)
                 .p95Ms(p95)
-                .rewriteAppliedRate(0.1)
                 .rewriteEffectiveRate(0.08)
                 .rewriteFallbackRate(0.01)
                 .successCount(100)
@@ -364,7 +361,6 @@ class EvalComparisonServiceTest {
                 .avgMs(avgMs)
                 .p50Ms(avgMs)
                 .p95Ms(p95Ms)
-                .rewriteAppliedRate(0.0)
                 .rewriteEffectiveRate(0.0)
                 .rewriteFallbackRate(0.0)
                 .successCount(100)

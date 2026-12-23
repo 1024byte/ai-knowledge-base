@@ -7,6 +7,8 @@ import com.hai.aiknowledgebase.dto.eval.EvalBaselineVO;
 import com.hai.aiknowledgebase.dto.eval.EvalCaseRequest;
 import com.hai.aiknowledgebase.dto.eval.EvalComparisonVO;
 import com.hai.aiknowledgebase.dto.eval.EvalDatasetVO;
+import com.hai.aiknowledgebase.dto.eval.EvalReferenceDraftRequest;
+import com.hai.aiknowledgebase.dto.eval.EvalReferenceDraftVO;
 import com.hai.aiknowledgebase.dto.eval.EvalRunCaseDetailVO;
 import com.hai.aiknowledgebase.dto.eval.EvalRunCreateRequest;
 import com.hai.aiknowledgebase.dto.eval.EvalRunDetailVO;
@@ -119,6 +121,12 @@ public class EvaluationController {
     public Result<Void> cancelGenerateTask(@PathVariable Long taskId) {
         datasetService.cancelGenerateTask(taskId);
         return Result.success();
+    }
+
+    @PostMapping("/datasets/{id}/cases/reference-draft")
+    public Result<EvalReferenceDraftVO> referenceDraft(@PathVariable Long id,
+                                                       @RequestBody EvalReferenceDraftRequest request) {
+        return Result.success(datasetService.generateReferenceDraft(id, request));
     }
 
     @PutMapping("/datasets/{id}/cases/{caseId}")
@@ -256,7 +264,8 @@ public class EvaluationController {
 
     @GetMapping("/runs/{id}/export")
     public ResponseEntity<byte[]> exportRun(@PathVariable Long id,
-                                            @RequestParam(defaultValue = "json") String format) {
+                                            @RequestParam(defaultValue = "json") String format,
+                                            @RequestParam(required = false) Integer topN) {
         String normalized = format.toLowerCase();
         byte[] content;
         MediaType mediaType;
@@ -269,8 +278,14 @@ public class EvaluationController {
             content = runService.exportCsv(id);
             mediaType = new MediaType("text", "csv", StandardCharsets.UTF_8);
             extension = "csv";
+        } else if ("review".equals(normalized) || "xlsx".equals(normalized)) {
+            // 人工评分底稿：含空白评分列与评分标准说明的双 Sheet Excel
+            content = runService.exportReviewXlsx(id, topN);
+            mediaType = MediaType.parseMediaType(
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+            extension = "xlsx";
         } else {
-            throw new BusinessException(400, "format 仅支持 json 或 csv");
+            throw new BusinessException(400, "format 仅支持 json、csv 或 review");
         }
         return ResponseEntity.ok()
                 .contentType(mediaType)

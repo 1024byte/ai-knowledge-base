@@ -57,8 +57,13 @@ public class EvalRunCaseDetailVO {
     private String referenceAnswer;
     /** 生成层评测：模型生成的答案 */
     private String generatedAnswer;
-    /** 生成层评测：答案覆盖率 */
-    private Double answerRecall;
+
+    /** 是否触发系统级拒答 */
+    private Boolean refused;
+    /** 拒答原因 */
+    private String refusalReason;
+    /** 是否为负样本 Case（tags 含 no-answer） */
+    private Boolean negative;
 
     /** 完整 RecallTestResponse，结构与召回测试接口一致。 */
     private RecallTestResponse resultSnapshot;

@@ -43,10 +43,6 @@ public class RecallTestResponse {
     @Builder.Default
     private List<String> rewriteSubQueries = new ArrayList<>();
 
-    /** 改写产出的排除关键词（已合并进本次检索过滤） */
-    @Builder.Default
-    private List<String> rewriteExcludeKeywords = new ArrayList<>();
-
     /** 进入改写链路前的原始查询 */
     private String originalQuery;
 

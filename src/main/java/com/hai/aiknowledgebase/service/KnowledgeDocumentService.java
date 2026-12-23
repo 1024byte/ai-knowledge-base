@@ -163,7 +163,7 @@ public class KnowledgeDocumentService {
      * <p>完整上传流程：</p>
      * <ol>
      *   <li><b>业务校验</b>：知识库存在性、文件格式、大小、标题长度</li>
-     *   <li><b>秒传去重</b>：SHA-256 哈希判断是否已存在相同文件</li>
+     *   <li><b>秒传去重</b>：SHA-256 判断<b>同一知识库内</b>是否已存在相同文件（跨库相同文件不视为重复）</li>
      *   <li><b>目录生成</b>：构建 {@code {uploadRoot}/{kbId}/{yyyy-MM}/} 目录结构</li>
      *   <li><b>文件存储</b>：将 MultipartFile 写入磁盘</li>
      *   <li><b>元数据入库</b>：状态初始化为 0（待处理）</li>
@@ -218,7 +218,9 @@ public class KnowledgeDocumentService {
         log.info("开始上传知识库文件: kbId={}, title={}, fileName={}, size={}",
                 kb.getId(), title, originalFilename, fileSize);
 
-        // ===== 6. SHA-256 秒传去重 =====
+        // ===== 6. SHA-256 秒传去重（仅限同一知识库） =====
+        // 仅在目标知识库内判断重复：跨知识库的相同文件会走正常流程，
+        // 将物理文件复制到目标知识库目录并新建记录，避免用户选择的知识库与标题被静默丢弃。
         String fileHash;
         try {
             fileHash = DigestUtils.sha256Hex(file.getInputStream());
@@ -227,10 +229,10 @@ public class KnowledgeDocumentService {
             throw new BusinessException(500, "文件处理失败");
         }
 
-        KnowledgeDocument existing = findByFileHash(fileHash);
+        KnowledgeDocument existing = findByFileHash(kb.getId(), fileHash);
         if (existing != null) {
-            log.info("文件已存在（秒传命中）: existingId={}", existing.getId());
-            return toUploadVO(existing, kb.getName());
+            log.info("文件已存在于本知识库（秒传命中）: kbId={}, existingId={}", kb.getId(), existing.getId());
+            return toUploadVO(existing, kb.getName(), true);
         }
 
         // ===== 7. 生成安全文件名并存储 =====
@@ -405,16 +407,19 @@ public class KnowledgeDocumentService {
     }
 
     /**
-     * <h3>根据文件哈希查询（秒传去重）</h3>
+     * <h3>根据文件哈希查询（同库秒传去重）</h3>
      *
-     * <p>判断系统中是否已存在相同哈希的文件，用于秒传场景。</p>
+     * <p>仅在指定知识库内判断是否已存在相同哈希的文件。跨知识库的相同文件不视为重复，
+     * 上传时会为新知识库新建独立记录并复制物理文件。</p>
      *
-     * @param fileHash 文件 MD5/SHA256
-     * @return 已存在的文件（null 表示不存在）
+     * @param kbId     所属知识库 ID
+     * @param fileHash 文件 SHA-256
+     * @return 该知识库内已存在的文件（null 表示不存在）
      */
-    public KnowledgeDocument findByFileHash(String fileHash) {
+    public KnowledgeDocument findByFileHash(Long kbId, String fileHash) {
         LambdaQueryWrapper<KnowledgeDocument> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(KnowledgeDocument::getFileHash, fileHash)
+        wrapper.eq(KnowledgeDocument::getKbId, kbId)
+                .eq(KnowledgeDocument::getFileHash, fileHash)
                 .last("LIMIT 1");
         return knowledgeDocumentMapper.selectOne(wrapper);
     }
@@ -1697,6 +1702,15 @@ public class KnowledgeDocumentService {
      * Entity → UploadVO 转换（上传接口响应）
      */
     private KnowledgeDocumentUploadVO toUploadVO(KnowledgeDocument doc, String kbName) {
+        return toUploadVO(doc, kbName, false);
+    }
+
+    /**
+     * Entity → UploadVO 转换
+     *
+     * @param duplicated 是否为同库秒传命中（true 表示本次未创建新记录）
+     */
+    private KnowledgeDocumentUploadVO toUploadVO(KnowledgeDocument doc, String kbName, boolean duplicated) {
         KnowledgeDocumentUploadVO vo = new KnowledgeDocumentUploadVO();
         vo.setId(doc.getId());
         vo.setTitle(doc.getTitle());
@@ -1704,6 +1718,7 @@ public class KnowledgeDocumentService {
         vo.setFileName(doc.getFileName());
         vo.setFileType(doc.getFileExt());
         vo.setFileSize(doc.getFileSize());
+        vo.setDuplicated(duplicated);
 
         vo.setParseStatus(mapParseStatus(doc.getStatus()));
         vo.setVectorStatus(mapVectorStatus(doc.getIsVectorized()));

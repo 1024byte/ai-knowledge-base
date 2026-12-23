@@ -75,7 +75,6 @@ class QueryRewriteServiceTest {
                 QueryRewriteResult.builder()
                         .rewrittenQuery("")
                         .expandKeywords(Collections.emptyList())
-                        .excludeKeywords(Collections.emptyList())
                         .confidence(0.0)
                         .path(RewritePath.L1_RULE)
                         .build()
@@ -108,7 +107,6 @@ class QueryRewriteServiceTest {
             QueryRewriteResult mockResult = QueryRewriteResult.builder()
                     .rewrittenQuery("改写后查询")
                     .expandKeywords(Collections.emptyList())
-                    .excludeKeywords(Collections.emptyList())
                     .confidence(0.9)
                     .path(RewritePath.L1_RULE)
                     .build();
@@ -173,7 +171,6 @@ class QueryRewriteServiceTest {
             QueryRewriteResult llmResult = QueryRewriteResult.builder()
                     .rewrittenQuery("EmbeddingStore 向量存储")
                     .expandKeywords(List.of("向量", "存储"))
-                    .excludeKeywords(Collections.emptyList())
                     .confidence(0.95)
                     .path(RewritePath.LLM_REWRITE)
                     .build();
@@ -198,7 +195,6 @@ class QueryRewriteServiceTest {
             QueryRewriteResult l1Result = QueryRewriteResult.builder()
                     .rewrittenQuery("测试查询")
                     .expandKeywords(Collections.emptyList())
-                    .excludeKeywords(Collections.emptyList())
                     .confidence(0.85)
                     .path(RewritePath.L1_RULE)
                     .build();
@@ -223,7 +219,6 @@ class QueryRewriteServiceTest {
             QueryRewriteResult l1Result = QueryRewriteResult.builder()
                     .rewrittenQuery("配置API接口")
                     .expandKeywords(List.of("API", "接口"))
-                    .excludeKeywords(Collections.emptyList())
                     .confidence(0.9)
                     .path(RewritePath.L1_RULE)
                     .build();
@@ -244,7 +239,6 @@ class QueryRewriteServiceTest {
             QueryRewriteResult l1Result = QueryRewriteResult.builder()
                     .rewrittenQuery("配置API接口")
                     .expandKeywords(Collections.emptyList())
-                    .excludeKeywords(Collections.emptyList())
                     .confidence(0.9)
                     .path(RewritePath.L1_RULE)
                     .build();
@@ -255,67 +249,6 @@ class QueryRewriteServiceTest {
 
             assertThat(result.getRewrittenQuery()).isEqualTo("配置API接口");
             verify(queryCorrector).correct("配质API");
-        }
-    }
-
-    // ==================== 场景5：排除词提取 ====================
-
-    @Nested
-    @DisplayName("场景5：排除词提取")
-    class ExcludeKeywordExtraction {
-
-        @Test
-        @DisplayName("\"不包含\" 模式应正确提取排除词")
-        void extractExcludeKeywordWithNotContain() {
-            QueryRewriteResult l1Result = QueryRewriteResult.builder()
-                    .rewrittenQuery("查询方法")
-                    .expandKeywords(Collections.emptyList())
-                    .excludeKeywords(List.of("删除"))
-                    .confidence(0.9)
-                    .path(RewritePath.L1_RULE)
-                    .build();
-            when(l1RuleBasedTransformer.applyRuleRewrite("查询方法不包含删除")).thenReturn(l1Result);
-
-            QueryRewriteResult result = queryRewriteService.rewrite(
-                    RewriteRequest.builder().query("查询方法不包含删除").build());
-
-            assertThat(result.getExcludeKeywords()).contains("删除");
-        }
-
-        @Test
-        @DisplayName("\"除了\" 模式应正确提取排除词")
-        void extractExcludeKeywordWithExcept() {
-            QueryRewriteResult l1Result = QueryRewriteResult.builder()
-                    .rewrittenQuery("查询方法")
-                    .expandKeywords(Collections.emptyList())
-                    .excludeKeywords(List.of("新增"))
-                    .confidence(0.9)
-                    .path(RewritePath.L1_RULE)
-                    .build();
-            when(l1RuleBasedTransformer.applyRuleRewrite("查询方法除了新增")).thenReturn(l1Result);
-
-            QueryRewriteResult result = queryRewriteService.rewrite(
-                    RewriteRequest.builder().query("查询方法除了新增").build());
-
-            assertThat(result.getExcludeKeywords()).contains("新增");
-        }
-
-        @Test
-        @DisplayName("无排除词时排除词列表应为空")
-        void noExcludeKeywordsWhenNoPattern() {
-            QueryRewriteResult l1Result = QueryRewriteResult.builder()
-                    .rewrittenQuery("查询方法列表")
-                    .expandKeywords(Collections.emptyList())
-                    .excludeKeywords(Collections.emptyList())
-                    .confidence(0.9)
-                    .path(RewritePath.L1_RULE)
-                    .build();
-            when(l1RuleBasedTransformer.applyRuleRewrite("查询方法列表")).thenReturn(l1Result);
-
-            QueryRewriteResult result = queryRewriteService.rewrite(
-                    RewriteRequest.builder().query("查询方法列表").build());
-
-            assertThat(result.getExcludeKeywords()).isEmpty();
         }
     }
 
@@ -331,7 +264,6 @@ class QueryRewriteServiceTest {
             QueryRewriteResult l1Result = QueryRewriteResult.builder()
                     .rewrittenQuery("改写后查询")
                     .expandKeywords(Collections.emptyList())
-                    .excludeKeywords(Collections.emptyList())
                     .confidence(0.9)
                     .path(RewritePath.L1_RULE)
                     .build();

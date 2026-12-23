@@ -18,8 +18,9 @@ import java.util.Set;
  * <ul>
  *   <li>相关性为二值：检索结果的 documentId 命中标注集合即为相关</li>
  *   <li>首个命中排名按 <b>chunk 位置</b>（1 起）</li>
- *   <li>Recall / Precision 按<b>文档去重</b>统计，Precision 分母取实际返回的去重文档数（≤K）</li>
- *   <li>NDCG 使用二值增益，DCG 按 chunk 位置，IDCG 取 min(标注数, K)</li>
+ *   <li>Recall / Precision 按<b>ID 去重</b>统计；Precision 分母固定为 K（标准 P@K）</li>
+ *   <li>NDCG 使用二值增益，DCG 按去重后的首次出现位置，IDCG 取 min(标注数, K)</li>
+ *   <li>MRR 截断 @10：首个命中排名超过 10 时记 0</li>
  *   <li>实际返回不足 K 时按实际长度计算（等价于超出部分 rel=0）</li>
  *   <li>聚合只统计成功 Case</li>
  * </ul>
@@ -27,6 +28,9 @@ import java.util.Set;
 public final class EvalMetricsCalculator {
 
     public static final List<Integer> KS = List.of(1, 3, 5, 10);
+
+    /** MRR 截断排名：与 Hit@10 / NDCG@10 保持同一观察窗口。 */
+    public static final int MRR_K = 10;
 
     private EvalMetricsCalculator() {
     }
@@ -132,7 +136,7 @@ public final class EvalMetricsCalculator {
         }
         List<RecallTestResponse.RecallResultItem> items = finalResults(response);
         List<Long> sequence = EvalContentMatcher.contentSequence(items, goldSet);
-        LevelMetrics level = compute(sequence, new LinkedHashSet<>(goldSet.annotatedIds()));
+        LevelMetrics level = compute(sequence, new LinkedHashSet<>(goldSet.annotatedIds()), true);
         return new ChunkCaseMetrics(level.firstHitRank(), level.hitAtK(), level.recallAtK(),
                 level.precisionAtK(), level.ndcgAtK(), level.mrr());
     }
@@ -145,8 +149,16 @@ public final class EvalMetricsCalculator {
 
     /**
      * 通用排名指标计算：文档级与切片级共用，只是 sequence 的元素含义不同。
+     *
+     * @param countPrecisionPerItem 内容级专用：Precision 按「检索结果条数」计数，
+     *                              避免多个检索块映射到同一标注块时分母塌缩导致虚高；
+     *                              文档/切片级按 ID 去重计数，避免同文档多切片重复刷分
      */
     private static LevelMetrics compute(List<Long> sequence, Set<Long> relevant) {
+        return compute(sequence, relevant, false);
+    }
+
+    private static LevelMetrics compute(List<Long> sequence, Set<Long> relevant, boolean countPrecisionPerItem) {
         Integer firstHitRank = null;
         for (int i = 0; i < sequence.size(); i++) {
             Long id = sequence.get(i);
@@ -162,7 +174,6 @@ public final class EvalMetricsCalculator {
         Map<String, Double> ndcgAtK = new HashMap<>();
         for (int k : KS) {
             int limit = Math.min(k, sequence.size());
-            Set<Long> uniqueIds = new LinkedHashSet<>();
             Set<Long> uniqueRelevant = new LinkedHashSet<>();
             Set<Long> scoredIds = new LinkedHashSet<>();
             double dcg = 0.0;
@@ -171,7 +182,6 @@ public final class EvalMetricsCalculator {
                 if (id == null) {
                     continue;
                 }
-                uniqueIds.add(id);
                 if (!scoredIds.add(id)) {
                     continue;
                 }
@@ -182,7 +192,9 @@ public final class EvalMetricsCalculator {
             }
             hitAtK.put(String.valueOf(k), !uniqueRelevant.isEmpty());
             recallAtK.put(String.valueOf(k), relevant.isEmpty() ? 0.0 : round4((double) uniqueRelevant.size() / relevant.size()));
-            precisionAtK.put(String.valueOf(k), uniqueIds.isEmpty() ? 0.0 : round4((double) uniqueRelevant.size() / uniqueIds.size()));
+            int precisionHits = countPrecisionPerItem
+                    ? countRelevantItems(sequence, relevant, limit) : uniqueRelevant.size();
+            precisionAtK.put(String.valueOf(k), round4((double) precisionHits / k));
 
             double idcg = 0.0;
             int idealLength = Math.min(relevant.size(), k);
@@ -192,35 +204,44 @@ public final class EvalMetricsCalculator {
             ndcgAtK.put(String.valueOf(k), idcg == 0.0 ? 0.0 : round4(dcg / idcg));
         }
 
-        double mrr = firstHitRank == null ? 0.0 : round4(1.0 / firstHitRank);
+        double mrr = firstHitRank == null || firstHitRank > MRR_K ? 0.0 : round4(1.0 / firstHitRank);
         return new LevelMetrics(firstHitRank, hitAtK, recallAtK, precisionAtK, ndcgAtK, mrr);
+    }
+
+    /** 按检索结果条数统计相关命中数（内容级专用，不去重）。 */
+    private static int countRelevantItems(List<Long> sequence, Set<Long> relevant, int limit) {
+        int hits = 0;
+        for (int i = 0; i < limit; i++) {
+            Long id = sequence.get(i);
+            if (id != null && relevant.contains(id)) {
+                hits++;
+            }
+        }
+        return hits;
     }
 
     /**
      * 聚合成功 Case 的汇总指标。
      *
-     * @param successful          成功 Case 的指标列表
-     * @param totalMsList         成功 Case 的耗时（与 successful 等长）
-     * @param rewriteAppliedCount 执行了查询改写流程的 Case 数
+     * @param successful           成功 Case 的指标列表
+     * @param totalMsList          成功 Case 的耗时（与 successful 等长）
+     * @param rewriteEvaluatedCount 参与改写统计的 Case 数（含负样本，与检索指标分母不同）
      * @param rewriteEffectiveCount 实际发生有效改写的 Case 数
      * @param rewriteFallbackCount LLM 改写回退的 Case 数
-     * @param pathDistribution    改写路径分布计数
-     * @param strategyDistribution 改写策略分布计数
-     * @param failedCount         失败 Case 数
+     * @param pathDistribution     改写路径分布计数
+     * @param failedCount          失败 Case 数
      */
-    /** 兼容旧调用方：不统计有效改写/回退/分布时的便捷重载。 */
+    /** 兼容旧调用方：不统计改写链路时的便捷重载。 */
     public static EvalMetricsSummary aggregate(List<CaseMetrics> successful, List<Long> totalMsList,
-                                               long rewriteAppliedCount, int failedCount) {
-        return aggregate(successful, totalMsList, rewriteAppliedCount, 0L, 0L,
-                new HashMap<>(), new HashMap<>(), failedCount);
+                                               int failedCount) {
+        return aggregate(successful, totalMsList, 0L, 0L, 0L, new HashMap<>(), failedCount);
     }
 
     public static EvalMetricsSummary aggregate(List<CaseMetrics> successful, List<Long> totalMsList,
-                                               long rewriteAppliedCount,
+                                               long rewriteEvaluatedCount,
                                                long rewriteEffectiveCount,
                                                long rewriteFallbackCount,
                                                Map<String, Integer> pathDistribution,
-                                               Map<String, Integer> strategyDistribution,
                                                int failedCount) {
         int n = successful.size();
         if (n == 0) {
@@ -242,12 +263,14 @@ public final class EvalMetricsCalculator {
             recall.put(key, round4(rec / n));
             precision.put(key, round4(prec / n));
         }
-        double mrrSum = 0, ndcgSum = 0;
+        double mrrSum = 0, ndcg5Sum = 0, ndcg10Sum = 0;
         for (CaseMetrics m : successful) {
             mrrSum += m.mrr();
-            ndcgSum += m.ndcgAt(10);
+            ndcg5Sum += m.ndcgAt(5);
+            ndcg10Sum += m.ndcgAt(10);
         }
-        ndcg.put("10", round4(ndcgSum / n));
+        ndcg.put("5", round4(ndcg5Sum / n));
+        ndcg.put("10", round4(ndcg10Sum / n));
 
         List<Long> sorted = new ArrayList<>(totalMsList);
         sorted.sort(Long::compareTo);
@@ -265,11 +288,9 @@ public final class EvalMetricsCalculator {
                 .avgMs(Math.round((double) total / n))
                 .p50Ms(percentile(sorted, 0.50))
                 .p95Ms(percentile(sorted, 0.95))
-                .rewriteAppliedRate(round4((double) rewriteAppliedCount / n))
-                .rewriteEffectiveRate(round4((double) rewriteEffectiveCount / n))
-                .rewriteFallbackRate(round4((double) rewriteFallbackCount / n))
-                .rewritePathDistribution(distribution(pathDistribution, n))
-                .rewriteStrategyDistribution(distribution(strategyDistribution, n))
+                .rewriteEffectiveRate(rate(rewriteEffectiveCount, rewriteEvaluatedCount))
+                .rewriteFallbackRate(rate(rewriteFallbackCount, rewriteEvaluatedCount))
+                .rewritePathDistribution(distribution(pathDistribution, rewriteEvaluatedCount))
                 .successCount(n)
                 .failedCount(failedCount)
                 .build();
@@ -286,14 +307,13 @@ public final class EvalMetricsCalculator {
             List<ChunkCaseMetrics> chunkSuccessful,
             List<ChunkCaseMetrics> contentSuccessful,
             List<Long> totalMsList,
-            long rewriteAppliedCount,
+            long rewriteEvaluatedCount,
             long rewriteEffectiveCount,
             long rewriteFallbackCount,
             Map<String, Integer> pathDistribution,
-            Map<String, Integer> strategyDistribution,
             int failedCount) {
-        EvalMetricsSummary summary = aggregate(successful, totalMsList, rewriteAppliedCount,
-                rewriteEffectiveCount, rewriteFallbackCount, pathDistribution, strategyDistribution, failedCount);
+        EvalMetricsSummary summary = aggregate(successful, totalMsList, rewriteEvaluatedCount,
+                rewriteEffectiveCount, rewriteFallbackCount, pathDistribution, failedCount);
         if (summary == null) {
             return null;
         }
@@ -344,26 +364,34 @@ public final class EvalMetricsCalculator {
             precision.put(key, round4(prec / count));
         }
         double mrrSum = 0;
-        double ndcgSum = 0;
+        double ndcg5Sum = 0;
+        double ndcg10Sum = 0;
         for (ChunkCaseMetrics m : metrics) {
             mrrSum += m.mrr();
-            ndcgSum += m.ndcgAt(10);
+            ndcg5Sum += m.ndcgAt(5);
+            ndcg10Sum += m.ndcgAt(10);
         }
-        ndcg.put("10", round4(ndcgSum / count));
+        ndcg.put("5", round4(ndcg5Sum / count));
+        ndcg.put("10", round4(ndcg10Sum / count));
         return new SubsetAggregate(hitRate, recall, precision, round4(mrrSum / count), ndcg);
     }
 
-    private static Map<String, Double> distribution(Map<String, Integer> counts, int n) {
+    private static Map<String, Double> distribution(Map<String, Integer> counts, long total) {
         Map<String, Double> result = new HashMap<>();
-        if (counts == null || n == 0) {
+        if (counts == null || total <= 0) {
             return result;
         }
         for (Map.Entry<String, Integer> entry : counts.entrySet()) {
             if (entry.getKey() != null && entry.getValue() != null) {
-                result.put(entry.getKey(), round4((double) entry.getValue() / n));
+                result.put(entry.getKey(), round4((double) entry.getValue() / total));
             }
         }
         return result;
+    }
+
+    /** 比率型指标；分母为 0 时返回 null，避免出现 0/0 被误读成 0%。 */
+    private static Double rate(long count, long total) {
+        return total <= 0 ? null : round4((double) count / total);
     }
 
     /** nearest-rank 百分位：sorted[ceil(p*N)-1]。 */

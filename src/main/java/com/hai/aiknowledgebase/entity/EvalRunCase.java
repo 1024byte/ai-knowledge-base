@@ -86,8 +86,11 @@ public class EvalRunCase {
     /** 生成层评测：模型基于检索上下文生成的答案 */
     private String generatedAnswer;
 
-    /** 生成层评测：答案对标准答案的句子级覆盖率，0~1 */
-    private Double answerRecall;
+    /** 是否触发系统级拒答（检索证据不足） */
+    private Boolean refused;
+
+    /** 拒答原因：NO_RESULT / TOO_FEW_EVIDENCE / LOW_RERANK_SCORE / LOW_VECTOR_SCORE */
+    private String refusalReason;
 
     private Long totalMs;
     /** 以下为检索链路分阶段耗时，未开启对应阶段时为空 */

@@ -2,9 +2,6 @@ package com.hai.aiknowledgebase.dto.eval;
 
 import lombok.Data;
 
-import java.util.ArrayList;
-import java.util.List;
-
 /**
  * 创建评测运行请求。
  *
@@ -31,5 +28,6 @@ public class EvalRunCreateRequest {
     private Boolean enableRewrite;
     /** 是否启用生成层评测：检索后调用 LLM 生成答案并计算答案覆盖率 */
     private Boolean enableAnswerGeneration;
-    private List<String> excludeKeywords = new ArrayList<>();
+    /** 是否启用系统级拒答判定（证据不足时直接拒答，用于测量拒答准确率） */
+    private Boolean enableRefusal;
 }

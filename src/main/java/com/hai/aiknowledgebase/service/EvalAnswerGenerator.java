@@ -25,7 +25,7 @@ import java.util.Map;
 
 /**
  * 评测答案生成器：在检索结果基础上，复用生产链路的父块合并与 Prompt 模板，
- * 调用 LLM 生成答案，并计算答案对标准答案的句子级覆盖率。
+ * 调用 LLM 生成答案，产物用于人工评分底稿与外部语义评测。
  *
  * <p>该组件仅用于评测链路，不影响生产问答。</p>
  */
@@ -66,6 +66,27 @@ public class EvalAnswerGenerator {
             {{context}}
 
             【问题】{{question}}""";
+
+    /** 标准答案草稿提示词：要点式、不加引用编号，避免与模型答案趋同 */
+    private static final String DEFAULT_REFERENCE_SYSTEM_PROMPT = """
+            你是评测数据集标注助手。请严格依据【证据片段】，为【问题】写出标准答案草稿。
+
+            ## 规则
+            1. 只使用证据片段中的事实，不得引入外部知识、常识推断或主观判断
+            2. 输出 2~4 句要点式答案，直接回答问题，不解释推理过程
+            3. 不要输出引用编号、标题、代码块或 Markdown 标记
+            4. 证据片段信息不足时，只写能确认的部分，不要补全或猜测
+            5. 保留原文的关键术语、数字与限定条件，避免同义替换导致语义漂移
+            """;
+
+    private static final String DEFAULT_REFERENCE_USER_TEMPLATE = """
+            【证据片段】
+            {{context}}
+
+            【问题】{{question}}""";
+
+    /** 标准答案草稿送入判官的上下文上限（字符），避免超长导致模型忽略证据 */
+    private static final int REFERENCE_MAX_CHARS = 6000;
 
     private final AutoMergeService autoMergeService;
     private final ChatModelProvider chatModelProvider;
@@ -122,6 +143,71 @@ public class EvalAnswerGenerator {
     }
 
     /**
+     * 基于证据切片生成标准答案草稿（供评测集 Case 编辑时一键填入）。
+     *
+     * <p>与答案生成的区别：不注入模型答案、不加引用编号、限定 2~4 句要点，
+     * 降低"参考答案与模型答案同源"导致的指标虚高。</p>
+     *
+     * @param question 评测问题
+     * @param segments 证据切片（按标注顺序）
+     * @param kbId     知识库 ID，用于 token 流水下钻
+     * @param refId    回溯标识
+     * @return 草稿文本；失败返回 null
+     */
+    public String generateReferenceDraft(String question, List<TextSegment> segments, Long kbId, String refId) {
+        if (question == null || question.isBlank() || segments == null || segments.isEmpty()) {
+            return null;
+        }
+        try {
+            String context = buildReferenceContext(segments);
+            if (context.isBlank()) {
+                return null;
+            }
+            String systemPrompt = promptValueProvider.getText("eval.reference.system",
+                    DEFAULT_REFERENCE_SYSTEM_PROMPT);
+            String userPrompt = promptValueProvider.getAndRender("eval.reference.user",
+                    DEFAULT_REFERENCE_USER_TEMPLATE, Map.of("context", context, "question", question));
+
+            List<ChatMessage> messages = new ArrayList<>();
+            messages.add(SystemMessage.from(systemPrompt));
+            messages.add(UserMessage.from(userPrompt));
+
+            ChatModel chatModel = chatModelProvider.chat();
+            long start = System.currentTimeMillis();
+            ChatResponse response = chatModel.chat(messages);
+            long elapsed = System.currentTimeMillis() - start;
+            String draft = response.aiMessage() == null ? null : response.aiMessage().text();
+
+            recordUsage(response, systemPrompt + "\n" + userPrompt, draft, elapsed, kbId, refId);
+            log.info("标准答案草稿生成完成: query={}, segments={}, length={}, 耗时={}ms",
+                    question, segments.size(), draft == null ? 0 : draft.length(), elapsed);
+            return draft;
+        } catch (Exception e) {
+            log.warn("标准答案草稿生成失败: query={}", question, e);
+            return null;
+        }
+    }
+
+    /** 按标注顺序拼接证据切片，超过字符上限即截断，避免模型忽略后半段证据。 */
+    private String buildReferenceContext(List<TextSegment> segments) {
+        StringBuilder builder = new StringBuilder();
+        int index = 1;
+        for (TextSegment segment : segments) {
+            String text = segment == null ? null : segment.text();
+            if (text == null || text.isBlank()) {
+                continue;
+            }
+            String block = "[" + index + "] " + text.trim() + "\n\n";
+            if (builder.length() + block.length() > REFERENCE_MAX_CHARS) {
+                break;
+            }
+            builder.append(block);
+            index++;
+        }
+        return builder.toString().trim();
+    }
+
+    /**
      * 记录一次答案生成调用的 token 消耗（系统看板 bizType=EVAL_GEN）。
      *
      * <p>与评测集自动生成共用同一业务类型，通过 {@code ref_id} 前缀区分
@@ -174,67 +260,6 @@ public class EvalAnswerGenerator {
         } catch (Exception e) {
             log.warn("Token 计量失败(EVAL_GEN/答案生成): {}", e.getMessage());
         }
-    }
-
-    /**
-     * 计算答案对标准答案的句子级覆盖率。
-     *
-     * <p>将标准答案按中文/英文标点拆句，检查每句是否在生成答案中出现。
-     * 为避免严格相等导致的误判，采用「去空白后包含」判定。</p>
-     *
-     * @param generatedAnswer 模型生成的答案
-     * @param referenceAnswer 标准答案
-     * @return 覆盖率 0~1；标准答案为空时返回 null
-     */
-    public Double calculateAnswerRecall(String generatedAnswer, String referenceAnswer) {
-        if (referenceAnswer == null || referenceAnswer.isBlank()) {
-            return null;
-        }
-        if (generatedAnswer == null || generatedAnswer.isBlank()) {
-            return 0.0;
-        }
-        List<String> sentences = splitSentences(referenceAnswer);
-        if (sentences.isEmpty()) {
-            return null;
-        }
-        String normalizedGenerated = normalize(generatedAnswer);
-        int covered = 0;
-        for (String sentence : sentences) {
-            String normalizedSentence = normalize(sentence);
-            if (normalizedSentence.isEmpty()) {
-                continue;
-            }
-            if (normalizedGenerated.contains(normalizedSentence)) {
-                covered++;
-            }
-        }
-        return sentences.isEmpty() ? null : (double) covered / sentences.size();
-    }
-
-    /** 按标点拆句，保留完整语义单元。 */
-    private List<String> splitSentences(String text) {
-        List<String> result = new ArrayList<>();
-        if (text == null || text.isBlank()) {
-            return result;
-        }
-        String[] parts = text.split("[。！？；!?;\\n]+");
-        for (String part : parts) {
-            String trimmed = part.trim();
-            if (!trimmed.isEmpty()) {
-                result.add(trimmed);
-            }
-        }
-        return result;
-    }
-
-    /** 去空白、去 Markdown 标记，降低格式差异对匹配的影响。 */
-    private String normalize(String text) {
-        if (text == null) {
-            return "";
-        }
-        return text.replaceAll("\\s+", "")
-                .replaceAll("[\\*\\#\\`\\-\\>\\[\\]\\(\\)]", "")
-                .trim();
     }
 
     /**

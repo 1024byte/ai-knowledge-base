@@ -18,15 +18,20 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
  * 基于文档片段自动生成评测 Case 的问答对生成器。
  *
  * <p>核心思路：拿一个 chunk 的文本喂给 CHAT 模型，让它反向问出
- * "这段内容能回答什么自然语言问题"，输出 JSON 数组以便解析。
+ * "这段内容能回答什么自然语言问题"，并同时给出标准答案与题型。
  * 这是评测数据集的常见构造方式（Dify / RAGFlow 均有同类能力）。</p>
+ *
+ * <p>输出结构已从"字符串数组"升级为"对象数组"，原因是纯问题数组
+ * 无法支撑语义评分（缺标准答案）与题型配比统计（缺类型标签）。</p>
  */
 @Slf4j
 @Component
@@ -36,36 +41,51 @@ public class EvalCaseGenerator {
     /**
      * 评测生成系统提示词默认值（DB 未配置 eval.gen.system 时兜底）。
      *
-     * <p>相比最初的"只输出 JSON 数组，不要任何解释"，这里显式给出 schema 与反例：
-     * 模型在无 schema、无示例时容易输出对象数组 {@code [{"question":"..."}]}
-     * 或被 ```json 代码块包裹，仅靠一句"不要解释"约束不住。</p>
+     * <p>除 JSON schema 外，这里显式约束 answer / type 字段，
+     * 并列出反例，避免模型退回字符串数组导致标准答案与题型丢失。</p>
      */
     private static final String DEFAULT_SYSTEM_PROMPT = """
             你是一个评测数据集生成助手。
             输出要求（严格遵守）：
-            1. 只输出一个 JSON 字符串数组，形如 ["问题1","问题2","问题3"]
-            2. 数组的每个元素必须是字符串，禁止输出对象
-            3. 禁止输出 json 代码块标记，禁止任何解释、前后缀、标题
-            4. 如果无法生成，输出空数组 []
+            1. 只输出一个 JSON 数组，元素是对象，形如：
+            [{"question":"问题","answer":"标准答案","type":"fact"}]
+            2. 每个对象必须包含 question、answer、type 三个字段，值均为字符串
+            3. type 只能取：fact（单点事实）、process（步骤流程）、negative-statement（原文明确说明不支持/不包含）
+            4. answer 为 1~2 句要点式短句，必须来自给定内容，不得补充外部知识
+            5. 禁止输出 json 代码块标记，禁止任何解释、前后缀、标题
+            6. 如果无法生成，输出空数组 []
 
             以下写法均不被接受：
-            - {"questions": ["..."]}
-            - [{"question": "..."}]
+            - ["问题1","问题2"]（字符串数组，缺少答案与类型）
+            - {"cases":[...]}（外层再包一层对象）
             - 用 json 代码块包裹数组
             """;
 
     /** 评测生成用户消息模板默认值（占位符 {{count}} / {{content}}） */
     private static final String DEFAULT_USER_TEMPLATE = """
-            基于下面这段知识内容，生成 {{count}} 条用户可能会问的自然语言问题。
-            要求：
-            1. 问题必须可以被这段内容直接回答（不要生成上下文依赖问题，如"它是什么"）；
+            基于下面这段知识内容，生成 {{count}} 条用户可能会问的自然语言问题，并给出标准答案。
+
+            出题要求：
+            1. 问题必须能被这段内容直接回答，禁止使用"它/该/这个/上述"等依赖上下文的指代；
             2. 每条问题聚焦单一事实，不要包含多项提问；
-            3. 用中文，语气模拟真实用户查询（口语化，不要太书面）；
-            4. 以 JSON 数组输出，每个元素是问题字符串，不要输出其他解释。
+            3. 用中文，模拟真实用户提问语气，口语化，不要照抄原文句式；
+            4. 【严禁关键词复述】不得直接使用原文中的连续短语（尤其禁止出现与原文连续重合 8 个字以上的片段）、
+               版本号或具体数字；请用同义改写、上位概念或"是什么/为什么/怎么做"的方式提问，
+               把原文术语留给答案，而不是写进问题；
+            5. answer 只写 1~2 句要点，必须来自知识内容，不得补充外部信息；
+            6. type 从 fact / process / negative-statement 中选择
+               （negative-statement 表示原文明确说明"不支持/不包含"）。
 
             知识内容：
             {{content}}
             """;
+
+    /** 自动生成的一条评测 Case：问题 + 标准答案 + 题型 */
+    public record GeneratedCase(String question, String answer, String type) {
+    }
+
+    /** 允许的题型；模型输出其他值一律置空，避免污染按题型统计 */
+    private static final List<String> ALLOWED_TYPES = List.of("fact", "process", "negative-statement");
 
     private final ChatModelProvider chatModelProvider;
     /** Prompt 模板动态读取器：eval.gen.* 支持页面热更 */
@@ -76,20 +96,20 @@ public class EvalCaseGenerator {
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     /**
-     * 基于一段片段文本生成若干条自然语言问题。
+     * 基于一段片段文本生成若干条评测 Case（问题 + 标准答案 + 题型）。
      *
      * @param chunk            片段
-     * @param questionsPerChunk 期望生成的问题数（1~3）
+     * @param casesPerChunk    期望生成的 Case 数（1~3）
      * @param kbId             所属知识库，用于看板按库统计
      * @param refId            回溯标识（此处为评测集 ID）
-     * @return 生成的问题列表；模型不可用或解析失败时返回空列表
+     * @return 生成的 Case 列表；模型不可用或解析失败时返回空列表
      */
-    public List<String> generateQuestions(KnowledgeDocumentChunk chunk, int questionsPerChunk,
-                                          Long kbId, String refId) {
+    public List<GeneratedCase> generateCases(KnowledgeDocumentChunk chunk, int casesPerChunk,
+                                             Long kbId, String refId) {
         if (chunk == null || chunk.getText() == null || chunk.getText().isBlank()) {
             return List.of();
         }
-        int count = Math.max(1, Math.min(3, questionsPerChunk));
+        int count = Math.max(1, Math.min(3, casesPerChunk));
 
         String systemPrompt = promptValueProvider.getText("eval.gen.system", DEFAULT_SYSTEM_PROMPT);
         String prompt = promptValueProvider.getAndRender("eval.gen.user", DEFAULT_USER_TEMPLATE,
@@ -104,14 +124,14 @@ public class EvalCaseGenerator {
             long elapsed = System.currentTimeMillis() - start;
 
             if (response == null || response.aiMessage() == null) {
-                log.warn("生成问答对时模型返回为空: chunkId={}", chunk.getId());
+                log.warn("生成评测 Case 时模型返回为空: chunkId={}", chunk.getId());
                 return List.of();
             }
             String text = response.aiMessage().text();
             recordUsage(response, systemPrompt + "\n" + prompt, text, elapsed, kbId, refId);
-            return parseQuestions(text, count);
+            return parseCases(text, count);
         } catch (Exception e) {
-            log.warn("生成问答对失败: chunkId={}, error={}", chunk.getId(), e.getMessage());
+            log.warn("生成评测 Case 失败: chunkId={}, error={}", chunk.getId(), e.getMessage());
             return List.of();
         }
     }
@@ -173,21 +193,29 @@ public class EvalCaseGenerator {
     private static final String[] QUESTION_FIELDS =
             {"question", "q", "text", "content", "query", "title"};
 
+    /** 对象元素中可能承载标准答案的字段名 */
+    private static final String[] ANSWER_FIELDS =
+            {"answer", "reference", "referenceAnswer", "a"};
+
+    /** 对象元素中可能承载题型的字段名 */
+    private static final String[] TYPE_FIELDS =
+            {"type", "category", "questionType"};
+
     /**
-     * 解析模型输出为问题列表：优先 JSON 数组，失败则按行兜底。
+     * 解析模型输出为 Case 列表：优先 JSON 数组，失败则按行兜底。
      *
-     * <p>Prompt 只是软约束，模型仍可能输出代码块包裹、对象数组、单引号 JSON 或
+     * <p>Prompt 只是软约束，模型仍可能输出代码块包裹、字符串数组、单引号 JSON 或
      * Markdown 列表，因此这里做多层容错，避免"生成成功但 0 条"的静默失败。</p>
      */
-    private List<String> parseQuestions(String raw, int expectedCount) {
+    private List<GeneratedCase> parseCases(String raw, int expectedCount) {
         if (raw == null || raw.isBlank()) {
             return List.of();
         }
 
-        // 1. 优先：提取配平的 JSON 数组并解析（平衡扫描不会正文引用编号 [1] 干扰）
+        // 1. 优先：提取配平的 JSON 数组并解析（平衡扫描不会被正文引用编号 [1] 干扰）
         String jsonArray = extractJsonArray(raw);
         if (jsonArray != null) {
-            List<String> fromJson = parseJsonArrayOrNull(jsonArray);
+            List<GeneratedCase> fromJson = parseJsonArrayOrNull(jsonArray);
             // 只要识别出合法 JSON 数组就直接采用（即使为空），不再走行兜底，
             // 避免把"以下是我生成的问题："这类解释文字误当成问题
             if (fromJson != null) {
@@ -195,7 +223,7 @@ public class EvalCaseGenerator {
             }
         }
 
-        // 2. 兜底：按行分割，兼容 Markdown 有序/无序列表
+        // 2. 兜底：按行分割，兼容 Markdown 有序/无序列表；此时没有答案与题型
         return limitAndDedup(parseLines(raw), expectedCount);
     }
 
@@ -243,7 +271,7 @@ public class EvalCaseGenerator {
                     depth--;
                     if (depth == 0) {
                         String candidate = raw.substring(start, i + 1);
-                        // 问题数组必然包含字符串引号；不含引号的 [1]、[2] 之类是正文引用编号，
+                        // 数组必然包含字符串/对象字面量；不含引号也不含冒号的 [1]、[2] 是正文引用编号，
                         // 跳过并继续寻找下一个 '['，避免误截断
                         if (candidate.indexOf('"') >= 0 || candidate.indexOf('\'') >= 0) {
                             return candidate;
@@ -258,11 +286,11 @@ public class EvalCaseGenerator {
     }
 
     /**
-     * 解析 JSON 数组为问题列表。
+     * 解析 JSON 数组为 Case 列表。
      *
      * @return 解析成功返回列表（可能为空）；不是合法 JSON 数组时返回 null
      */
-    private List<String> parseJsonArrayOrNull(String json) {
+    private List<GeneratedCase> parseJsonArrayOrNull(String json) {
         JsonNode root = tryParseArray(json);
         if (root == null) {
             // 单引号兼容：模型偶尔输出 ['a','b'] 这种非标准 JSON
@@ -271,12 +299,15 @@ public class EvalCaseGenerator {
         if (root == null) {
             return null;
         }
-        List<String> result = new ArrayList<>();
+        List<GeneratedCase> result = new ArrayList<>();
         for (JsonNode node : root) {
             String q = extractQuestionText(node);
-            if (q != null) {
-                result.add(q);
+            if (q == null) {
+                continue;
             }
+            String answer = extractField(node, ANSWER_FIELDS);
+            String type = normalizeType(extractField(node, TYPE_FIELDS));
+            result.add(new GeneratedCase(q, answer, type));
         }
         return result;
     }
@@ -318,6 +349,29 @@ public class EvalCaseGenerator {
         return null;
     }
 
+    /** 从对象元素中取第一个非空文本字段；字符串元素直接返回 null。 */
+    private String extractField(JsonNode node, String[] fields) {
+        if (node == null || !node.isObject()) {
+            return null;
+        }
+        for (String field : fields) {
+            JsonNode v = node.get(field);
+            if (v != null && v.isTextual() && !v.asText().isBlank()) {
+                return v.asText().strip();
+            }
+        }
+        return null;
+    }
+
+    /** 题型归一化：只接受白名单值，其余置空，避免统计口径被脏值污染。 */
+    private String normalizeType(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String t = raw.strip().toLowerCase(Locale.ROOT);
+        return ALLOWED_TYPES.contains(t) ? t : null;
+    }
+
     /**
      * 问题有效性校验。
      *
@@ -333,8 +387,8 @@ public class EvalCaseGenerator {
     }
 
     /** 按行兜底解析：兼容 Markdown 有序/无序列表，逐行做有效性校验。 */
-    private List<String> parseLines(String raw) {
-        List<String> result = new ArrayList<>();
+    private List<GeneratedCase> parseLines(String raw) {
+        List<GeneratedCase> result = new ArrayList<>();
         for (String line : raw.split("\n")) {
             String cleaned = line.strip()
                     // 去掉有序列表前缀：1. / 1、 / 1) / 1]
@@ -349,17 +403,21 @@ public class EvalCaseGenerator {
                 continue;
             }
             if (isValidQuestion(cleaned)) {
-                result.add(cleaned);
+                result.add(new GeneratedCase(cleaned, null, null));
             }
         }
         return result;
     }
 
-    /** 去重（保持首次出现顺序）并截断到期望数量。 */
-    private List<String> limitAndDedup(List<String> list, int expectedCount) {
-        List<String> unique = new ArrayList<>(new java.util.LinkedHashSet<>(list));
-        return unique.size() > expectedCount
-                ? new ArrayList<>(unique.subList(0, expectedCount))
-                : unique;
+    /** 按问题文本去重（保持首次出现顺序）并截断到期望数量。 */
+    private List<GeneratedCase> limitAndDedup(List<GeneratedCase> list, int expectedCount) {
+        Map<String, GeneratedCase> unique = new LinkedHashMap<>();
+        for (GeneratedCase item : list) {
+            unique.putIfAbsent(item.question(), item);
+        }
+        List<GeneratedCase> values = new ArrayList<>(unique.values());
+        return values.size() > expectedCount
+                ? new ArrayList<>(values.subList(0, expectedCount))
+                : values;
     }
 }

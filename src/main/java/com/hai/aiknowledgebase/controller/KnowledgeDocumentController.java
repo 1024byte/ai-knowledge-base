@@ -81,10 +81,15 @@ public class KnowledgeDocumentController {
      *     "fileSize": 2048000,
      *     "parseStatus": "unparsed",
      *     "vectorStatus": "unvectorized",
-     *     "createdAt": "2026-11-04 10:30:00"
+     *     "createdAt": "2026-11-04 10:30:00",
+     *     "duplicated": false
      *   }
      * }
      * }</pre>
+     *
+     * <h4>秒传去重</h4>
+     * <p>去重范围仅限目标知识库：同一知识库内已存在相同文件（SHA-256 相同）时，直接返回已有记录并置
+     * {@code duplicated=true}；其它知识库存在相同文件时不视为重复，会为本知识库新建独立记录。</p>
      *
      * <h4>错误码</h4>
      * <table>

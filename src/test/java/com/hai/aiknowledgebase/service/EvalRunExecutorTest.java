@@ -8,6 +8,8 @@ import com.hai.aiknowledgebase.entity.EvalRunCase;
 import com.hai.aiknowledgebase.mapper.EvalCaseMapper;
 import com.hai.aiknowledgebase.mapper.EvalRunCaseMapper;
 import com.hai.aiknowledgebase.mapper.EvalRunMapper;
+import com.hai.aiknowledgebase.mapper.KnowledgeDocumentChunkMapper;
+import com.hai.aiknowledgebase.retrieve.RefusalDecider;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -21,7 +23,10 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -38,13 +43,24 @@ class EvalRunExecutorTest {
     @Mock
     private RecallTestService recallTestService;
     @Mock
+    private KnowledgeDocumentChunkMapper chunkMapper;
+    @Mock
+    private EvalAnswerGenerator answerGenerator;
+    @Mock
+    private RefusalDecider refusalDecider;
+    @Mock
+    private PromptValueProvider promptValueProvider;
+    @Mock
     private ThreadPoolTaskExecutor taskExecutor;
 
     private EvalRunExecutor executor;
 
     @BeforeEach
     void setUp() {
-        executor = new EvalRunExecutor(runMapper, caseMapper, runCaseMapper, recallTestService, taskExecutor);
+        lenient().when(refusalDecider.decide(anyBoolean(), anyInt(), any(), any()))
+                .thenReturn(new RefusalDecider.Decision(false, null));
+        executor = new EvalRunExecutor(runMapper, caseMapper, runCaseMapper, chunkMapper,
+                recallTestService, answerGenerator, refusalDecider, promptValueProvider, taskExecutor);
     }
 
     @Test

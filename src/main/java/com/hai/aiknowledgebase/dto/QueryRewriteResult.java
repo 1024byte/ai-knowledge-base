@@ -28,9 +28,6 @@ public class QueryRewriteResult {
     /** 扩展的关键词列表（用于 BM25 精确匹配） */
     private List<String> expandKeywords;
 
-    /** 排除关键词列表（用于检索过滤，如"不要XX"） */
-    private List<String> excludeKeywords;
-
     /** 置信度 0.0-1.0，用于决定是否降级或跳过后续层级 */
     private double confidence;
 

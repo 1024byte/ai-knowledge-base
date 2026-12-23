@@ -14,6 +14,7 @@ import com.hai.aiknowledgebase.mapper.EvalCaseMapper;
 import com.hai.aiknowledgebase.mapper.EvalRunCaseMapper;
 import com.hai.aiknowledgebase.mapper.EvalRunMapper;
 import com.hai.aiknowledgebase.mapper.KnowledgeDocumentChunkMapper;
+import com.hai.aiknowledgebase.retrieve.RefusalDecider;
 import dev.langchain4j.data.segment.TextSegment;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -42,9 +43,14 @@ public class EvalRunExecutor {
     private final KnowledgeDocumentChunkMapper chunkMapper;
     private final RecallTestService recallTestService;
     private final EvalAnswerGenerator answerGenerator;
+    private final RefusalDecider refusalDecider;
+    private final PromptValueProvider promptValueProvider;
     private final ThreadPoolTaskExecutor taskExecutor;
 
     private final Map<Long, AtomicBoolean> cancelFlags = new ConcurrentHashMap<>();
+
+    /** 未配置 rag.refusal 提示词时的兜底拒答文案 */
+    private static final String DEFAULT_REFUSAL_TEXT = "根据提供的文档，没有找到相关信息。";
 
     public EvalRunExecutor(EvalRunMapper runMapper,
                            EvalCaseMapper caseMapper,
@@ -52,6 +58,8 @@ public class EvalRunExecutor {
                            KnowledgeDocumentChunkMapper chunkMapper,
                            RecallTestService recallTestService,
                            EvalAnswerGenerator answerGenerator,
+                           RefusalDecider refusalDecider,
+                           PromptValueProvider promptValueProvider,
                            @Qualifier("evalTaskExecutor") ThreadPoolTaskExecutor taskExecutor) {
         this.runMapper = runMapper;
         this.caseMapper = caseMapper;
@@ -59,6 +67,8 @@ public class EvalRunExecutor {
         this.chunkMapper = chunkMapper;
         this.recallTestService = recallTestService;
         this.answerGenerator = answerGenerator;
+        this.refusalDecider = refusalDecider;
+        this.promptValueProvider = promptValueProvider;
         this.taskExecutor = taskExecutor;
     }
 
@@ -106,11 +116,9 @@ public class EvalRunExecutor {
             List<EvalMetricsCalculator.CaseMetrics> successfulMetrics = new ArrayList<>();
             List<EvalMetricsCalculator.ChunkCaseMetrics> successfulChunkMetrics = new ArrayList<>();
             List<EvalMetricsCalculator.ChunkCaseMetrics> successfulContentMetrics = new ArrayList<>();
-            List<Double> successfulAnswerRecalls = new ArrayList<>();
             List<Long> successfulTimes = new ArrayList<>();
             // 分阶段耗时样本：改写 / 向量 / BM25 / 重排，未启用的阶段不会出现
             Map<String, List<Long>> stageSamples = new LinkedHashMap<>();
-            long rewriteAppliedCount = 0;
 
             // 预加载标注切片与同文档相邻切片：内容级口径需要文本做重叠加判定，避免逐条查库
             Map<Long, KnowledgeDocumentChunk> annotatedChunks = loadAnnotatedChunks(cases);
@@ -118,42 +126,68 @@ public class EvalRunExecutor {
             long rewriteEffectiveCount = 0;
             long rewriteFallbackCount = 0;
             Map<String, Integer> rewritePathDistribution = new HashMap<>();
-            Map<String, Integer> rewriteStrategyDistribution = new HashMap<>();
             int successCount = 0;
             int failedCount = 0;
             int progress = 0;
+            // 拒答评估计数：负样本（tags 含 no-answer）与正样本分开统计
+            int negativeCaseCount = 0;
+            int negativeRefusedCount = 0;
+            int positiveCaseCount = 0;
+            int falseRefusalCount = 0;
 
             for (EvalCase evalCase : cases) {
                 if (isCanceled(runId, cancelFlag)) {
                     break;
                 }
+                boolean negativeCase = EvalDatasetService.isNegativeCase(evalCase.getTags());
                 try {
                     RecallTestResponse response = recallTestService.run(
                             buildRequest(run, evalCase), run.getParamSnapshot());
-                    EvalMetricsCalculator.CaseMetrics metrics = EvalMetricsCalculator.caseMetrics(
-                            response, evalCase.getRelevantDocumentIds());
-                    EvalMetricsCalculator.ChunkCaseMetrics chunkMetrics =
-                            EvalMetricsCalculator.chunkCaseMetrics(response, evalCase.getRelevantChunkIds());
-                    EvalContentMatcher.GoldSet goldSet = buildGoldTexts(
+                    // 负样本不参与检索质量指标，仅用于测量系统级拒答
+                    EvalMetricsCalculator.CaseMetrics metrics = negativeCase ? null
+                            : EvalMetricsCalculator.caseMetrics(response, evalCase.getRelevantDocumentIds());
+                    EvalMetricsCalculator.ChunkCaseMetrics chunkMetrics = negativeCase ? null
+                            : EvalMetricsCalculator.chunkCaseMetrics(response, evalCase.getRelevantChunkIds());
+                    EvalContentMatcher.GoldSet goldSet = negativeCase ? null : buildGoldTexts(
                             evalCase.getRelevantChunkIds(), annotatedChunks, chunksByDocIndex);
-                    EvalMetricsCalculator.ChunkCaseMetrics contentMetrics =
-                            EvalMetricsCalculator.contentCaseMetrics(response, goldSet);
+                    EvalMetricsCalculator.ChunkCaseMetrics contentMetrics = negativeCase ? null
+                            : EvalMetricsCalculator.contentCaseMetrics(response, goldSet);
                     long totalMs = response.getTotalMs() == null ? 0L : response.getTotalMs();
 
-                    // 生成层评测：仅当开启开关且 Case 有标准答案时执行
+                    // 系统级拒答判定：评测链路由运行配置强制开启，阈值读取参数管理
+                    RefusalDecider.Decision refusal = refusalDecider.decide(
+                            Boolean.TRUE.equals(run.getConfigSnapshot().getEnableRefusal()),
+                            finalResultCount(response),
+                            topRerankScore(response),
+                            topVectorScore(response));
+                    boolean refused = refusal.refused();
+
+                    // 生成层：拒答时直接写入拒答文案；否则仅在开关开启且有标准答案时生成。
+                    // 生成结果只用于人工评分底稿与外部语义评测，不再计算字面覆盖率指标。
                     String generatedAnswer = null;
-                    Double answerRecall = null;
-                    if (Boolean.TRUE.equals(run.getConfigSnapshot().getEnableAnswerGeneration())
+                    if (refused) {
+                        generatedAnswer = refusalText();
+                    } else if (Boolean.TRUE.equals(run.getConfigSnapshot().getEnableAnswerGeneration())
                             && evalCase.getReferenceAnswer() != null
                             && !evalCase.getReferenceAnswer().isBlank()) {
                         try {
                             List<TextSegment> segments = buildSegmentsFromResponse(response);
                             generatedAnswer = answerGenerator.generateAnswer(
                                     evalCase.getQuery(), segments, run.getKbId(), "answer:run-" + runId);
-                            answerRecall = answerGenerator.calculateAnswerRecall(
-                                    generatedAnswer, evalCase.getReferenceAnswer());
                         } catch (Exception e) {
                             log.warn("评测答案生成异常: runId={}, caseId={}", runId, evalCase.getId(), e);
+                        }
+                    }
+
+                    if (negativeCase) {
+                        negativeCaseCount++;
+                        if (refused) {
+                            negativeRefusedCount++;
+                        }
+                    } else {
+                        positiveCaseCount++;
+                        if (refused) {
+                            falseRefusalCount++;
                         }
                     }
 
@@ -164,13 +198,13 @@ public class EvalRunExecutor {
                             .tags(copy(evalCase.getTags()))
                             .relevantDocumentIds(evalCase.getRelevantDocumentIds())
                             .relevantChunkIds(copy(evalCase.getRelevantChunkIds()))
-                            .hitLevel(chunkMetrics == null ? "DOCUMENT" : "CHUNK")
+                            .hitLevel(negativeCase ? "NEGATIVE" : (chunkMetrics == null ? "DOCUMENT" : "CHUNK"))
                             .sortOrder(evalCase.getSortOrder())
-                            .firstHitRank(metrics.firstHitRank())
-                            .hitAtK(metrics.hitAtK())
-                            .recallAt5(metrics.recallAt(5))
-                            .ndcgAt10(metrics.ndcgAt(10))
-                            .mrr(metrics.mrr())
+                            .firstHitRank(metrics == null ? null : metrics.firstHitRank())
+                            .hitAtK(metrics == null ? null : metrics.hitAtK())
+                            .recallAt5(metrics == null ? null : metrics.recallAt(5))
+                            .ndcgAt10(metrics == null ? null : metrics.ndcgAt(10))
+                            .mrr(metrics == null ? null : metrics.mrr())
                             .chunkFirstHitRank(chunkMetrics == null ? null : chunkMetrics.firstHitRank())
                             .chunkHitAtK(chunkMetrics == null ? null : chunkMetrics.hitAtK())
                             .chunkRecallAt5(chunkMetrics == null ? null : chunkMetrics.recallAt(5))
@@ -183,7 +217,8 @@ public class EvalRunExecutor {
                             .contentMrr(contentMetrics == null ? null : contentMetrics.mrr())
                             .generatedAnswer(generatedAnswer)
                             .referenceAnswer(evalCase.getReferenceAnswer())
-                            .answerRecall(answerRecall)
+                            .refused(refused ? Boolean.TRUE : null)
+                            .refusalReason(refusal.reason())
                             .totalMs(totalMs)
                             .rewriteMs(response.getRewriteMs())
                             .vectorMs(response.getVectorMs())
@@ -191,29 +226,25 @@ public class EvalRunExecutor {
                             .rerankMs(response.getRerankMs())
                             .rewritePath(response.getRewritePath())
                             .rewrittenQuery(response.getRewrittenQuery())
-                            .retrievedDocumentIds(metrics.retrievedDocumentIds())
-                            .retrievedScores(metrics.retrievedScores())
+                            .retrievedDocumentIds(metrics == null ? List.of() : metrics.retrievedDocumentIds())
+                            .retrievedScores(metrics == null ? List.of() : metrics.retrievedScores())
                             .resultSnapshot(response)
                             .createdAt(LocalDateTime.now())
                             .build());
-                    successfulMetrics.add(metrics);
+                    if (metrics != null) {
+                        successfulMetrics.add(metrics);
+                    }
                     if (chunkMetrics != null) {
                         successfulChunkMetrics.add(chunkMetrics);
                     }
                     if (contentMetrics != null) {
                         successfulContentMetrics.add(contentMetrics);
                     }
-                    if (answerRecall != null) {
-                        successfulAnswerRecalls.add(answerRecall);
-                    }
                     successfulTimes.add(totalMs);
                     addStageSample(stageSamples, "rewrite", response.getRewriteMs());
                     addStageSample(stageSamples, "vector", response.getVectorMs());
                     addStageSample(stageSamples, "bm25", response.getBm25Ms());
                     addStageSample(stageSamples, "rerank", response.getRerankMs());
-                    if (Boolean.TRUE.equals(response.getRewriteApplied())) {
-                        rewriteAppliedCount++;
-                    }
                     if (Boolean.TRUE.equals(response.getRewriteEffective())) {
                         rewriteEffectiveCount++;
                     }
@@ -222,9 +253,6 @@ public class EvalRunExecutor {
                     }
                     if (response.getRewritePath() != null) {
                         rewritePathDistribution.merge(response.getRewritePath(), 1, Integer::sum);
-                    }
-                    if (response.getRewriteStrategy() != null) {
-                        rewriteStrategyDistribution.merge(response.getRewriteStrategy(), 1, Integer::sum);
                     }
                     successCount++;
                 } catch (Exception e) {
@@ -236,8 +264,8 @@ public class EvalRunExecutor {
                             .tags(copy(evalCase.getTags()))
                             .relevantDocumentIds(evalCase.getRelevantDocumentIds())
                             .relevantChunkIds(copy(evalCase.getRelevantChunkIds()))
-                            .hitLevel(evalCase.getRelevantChunkIds() == null
-                                    || evalCase.getRelevantChunkIds().isEmpty() ? "DOCUMENT" : "CHUNK")
+                            .hitLevel(negativeCase ? "NEGATIVE" : (evalCase.getRelevantChunkIds() == null
+                                    || evalCase.getRelevantChunkIds().isEmpty() ? "DOCUMENT" : "CHUNK"))
                             .sortOrder(evalCase.getSortOrder())
                             .errorMessage(errorMessage(e))
                             .createdAt(LocalDateTime.now())
@@ -250,22 +278,31 @@ public class EvalRunExecutor {
 
             EvalMetricsSummary summary = EvalMetricsCalculator.aggregateWithChunk(
                     successfulMetrics, successfulChunkMetrics, successfulContentMetrics, successfulTimes,
-                    rewriteAppliedCount, rewriteEffectiveCount, rewriteFallbackCount,
-                    rewritePathDistribution, rewriteStrategyDistribution, failedCount);
+                    successCount, rewriteEffectiveCount, rewriteFallbackCount,
+                    rewritePathDistribution, failedCount);
+            // 全部为负样本时检索侧无指标，但仍需一个容器承载拒答评估结果
+            if (summary == null && (negativeCaseCount + positiveCaseCount) > 0) {
+                summary = new EvalMetricsSummary();
+                summary.setSuccessCount(negativeCaseCount + positiveCaseCount);
+                summary.setFailedCount(failedCount);
+            }
             if (summary != null) {
+                // 成功数包含负样本（负样本不参与检索指标，但确实是成功执行的 Case）
+                summary.setSuccessCount(successCount);
                 EvalMetricsCalculator.StageLatency stageLatency =
                         EvalMetricsCalculator.stageLatency(stageSamples);
                 summary.setStageAvgMs(stageLatency.avg());
                 summary.setStageP50Ms(stageLatency.p50());
                 summary.setStageP95Ms(stageLatency.p95());
-                if (!successfulAnswerRecalls.isEmpty()) {
-                    double sum = 0;
-                    for (Double recall : successfulAnswerRecalls) {
-                        sum += recall;
-                    }
-                    summary.setAnswerRecall(Math.round(sum / successfulAnswerRecalls.size() * 10000.0) / 10000.0);
-                    summary.setAnswerEvaluatedCount(successfulAnswerRecalls.size());
-                }
+                // 拒答评估：仅负样本参与拒答准确率，正样本参与误拒率
+                summary.setNegativeCaseCount(negativeCaseCount);
+                summary.setNegativeRefusedCount(negativeRefusedCount);
+                summary.setFalseRefusalCount(falseRefusalCount);
+                summary.setRefusalEvaluatedCount(negativeCaseCount + positiveCaseCount);
+                summary.setRefusalAccuracy(negativeCaseCount == 0 ? null
+                        : round4((double) negativeRefusedCount / negativeCaseCount));
+                summary.setFalseRefusalRate(positiveCaseCount == 0 ? null
+                        : round4((double) falseRefusalCount / positiveCaseCount));
             }
             boolean canceled = isCanceled(runId, cancelFlag);
             LocalDateTime finishedAt = LocalDateTime.now();
@@ -273,7 +310,8 @@ public class EvalRunExecutor {
             finished.setId(runId);
             finished.setState(canceled ? "CANCELED" : "SUCCESS");
             finished.setMetricsSummary(summary);
-            finished.setHitRateAt5(summary == null ? null : summary.getHitRate().get("5"));
+            finished.setHitRateAt5(summary == null || summary.getHitRate() == null
+                    ? null : summary.getHitRate().get("5"));
             finished.setAvgMs(summary == null ? null : summary.getAvgMs());
             finished.setTotalMs(System.currentTimeMillis() - executionStart);
             finished.setFinishedAt(finishedAt);
@@ -387,7 +425,8 @@ public class EvalRunExecutor {
         return EvalContentMatcher.expandGoldSet(annotated, candidates);
     }
 
-    private RecallTestRequest buildRequest(EvalRun run, EvalCase evalCase) {        EvalRunConfig config = run.getConfigSnapshot();
+    private RecallTestRequest buildRequest(EvalRun run, EvalCase evalCase) {
+        EvalRunConfig config = run.getConfigSnapshot();
         return RecallTestRequest.builder()
                 .query(evalCase.getQuery())
                 .kbIds(List.of(run.getKbId()))
@@ -405,7 +444,6 @@ public class EvalRunExecutor {
                 .maxCandidates(config.getMaxCandidates())
                 .topN(config.getTopN())
                 .enableRewrite(config.getEnableRewrite())
-                .excludeKeywords(copy(config.getExcludeKeywords()))
                 .build();
     }
 
@@ -451,13 +489,60 @@ public class EvalRunExecutor {
         return segments;
     }
 
+    /** 最终生效的检索片段数，用于拒答判定。 */
+    private int finalResultCount(RecallTestResponse response) {
+        if (response == null || response.getResults() == null
+                || response.getResults().getFinalResults() == null) {
+            return 0;
+        }
+        return response.getResults().getFinalResults().size();
+    }
+
+    /** top1 精排 logits，未精排时返回 null。 */
+    private Double topRerankScore(RecallTestResponse response) {
+        RecallTestResponse.RecallResultItem first = firstFinalItem(response);
+        return first == null ? null : first.getRerankScore();
+    }
+
+    /**
+     * top1 向量余弦相似度。
+     *
+     * <p>仅当最终结果分数口径为 cosine（纯向量检索链路）时可用；
+     * RRF / BM25 口径下分数量纲不同，返回 null 由拒答判定跳过该条规则。</p>
+     */
+    private Double topVectorScore(RecallTestResponse response) {
+        if (response == null || !"cosine".equalsIgnoreCase(response.getScoreType())) {
+            return null;
+        }
+        RecallTestResponse.RecallResultItem first = firstFinalItem(response);
+        return first == null ? null : first.getScore();
+    }
+
+    private RecallTestResponse.RecallResultItem firstFinalItem(RecallTestResponse response) {
+        if (response == null || response.getResults() == null
+                || response.getResults().getFinalResults() == null
+                || response.getResults().getFinalResults().isEmpty()) {
+            return null;
+        }
+        return response.getResults().getFinalResults().get(0);
+    }
+
+    /** 拒答文案：优先取 Prompt 管理中的 rag.refusal，未配置时使用兜底文案。 */
+    private String refusalText() {
+        String text = promptValueProvider.getText("rag.refusal", DEFAULT_REFUSAL_TEXT);
+        return text == null || text.isBlank() ? DEFAULT_REFUSAL_TEXT : text;
+    }
+
+    private static double round4(double value) {
+        return Math.round(value * 10000.0) / 10000.0;
+    }
+
     private boolean isCanceled(Long runId, AtomicBoolean cancelFlag) {
         if (cancelFlag.get()) {
             return true;
         }
         EvalRun current = runMapper.selectById(runId);
-        return current == null || "CANCELED".equals(current.getState());
-    }
+        return current == null || "CANCELED".equals(current.getState());    }
 
     private void updateProgress(Long runId, int progress, int successCount, int failedCount) {
         EvalRun update = new EvalRun();

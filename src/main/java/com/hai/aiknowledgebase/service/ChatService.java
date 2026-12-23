@@ -10,6 +10,7 @@ import com.hai.aiknowledgebase.retrieve.RankedResult;
 import com.hai.aiknowledgebase.retrieve.RetrievalCoordinator;
 import com.hai.aiknowledgebase.retrieve.AutoMergeService;
 import com.hai.aiknowledgebase.retrieve.AutoMergeService.PromptUnit;
+import com.hai.aiknowledgebase.retrieve.RefusalDecider;
 import com.hai.aiknowledgebase.entity.ChatHistory;
 import com.hai.aiknowledgebase.entity.TokenUsageLog;
 import com.hai.aiknowledgebase.exception.BusinessException;
@@ -88,6 +89,11 @@ public class ChatService {
     private final TokenUsageRecorder tokenUsageRecorder;
     /** 父块自动合并：仅影响 Prompt 上下文，引用与评测仍用原始子切片 */
     private final AutoMergeService autoMergeService;
+    /** 系统级无答案拒答判定（证据不足时不调用 LLM，直接返回拒答文案） */
+    private final RefusalDecider refusalDecider;
+
+    /** Prompt 管理未配置 rag.refusal 时的兜底拒答文案 */
+    private static final String DEFAULT_REFUSAL_TEXT = "根据提供的文档，没有找到相关信息。";
 
     @Value("${chat.prompt.max-context-tokens:2500}")
     private int maxContextTokens;
@@ -162,7 +168,8 @@ public class ChatService {
                        ParamValueProvider paramValueProvider,
                        PromptValueProvider promptValueProvider,
                        TokenUsageRecorder tokenUsageRecorder,
-                       AutoMergeService autoMergeService) {
+                       AutoMergeService autoMergeService,
+                       RefusalDecider refusalDecider) {
         this.chatModelProvider = chatModelProvider;
         this.embeddingStore = embeddingStore;
         this.embeddingModel = embeddingModel;
@@ -177,6 +184,7 @@ public class ChatService {
         this.promptValueProvider = promptValueProvider;
         this.tokenUsageRecorder = tokenUsageRecorder;
         this.autoMergeService = autoMergeService;
+        this.refusalDecider = refusalDecider;
     }
 
 
@@ -308,10 +316,9 @@ public class ChatService {
 
         String searchQuery = rewriteResult.getRewrittenQuery();//意图词
         List<String> expandKeywords = rewriteResult.getExpandKeywords();//扩展关键词
-        List<String> excludeKeywords = rewriteResult.getExcludeKeywords();//排除关键词
         List<String> subQueries = rewriteResult.getSubQueries(); //任务分解子查询
-        log.info("查询改写 | 原始: {} | 改写: {} | 扩展词: {} | 排除词: {} | 子查询: {} | 置信度: {} | 路径: {} | 策略: {}",
-                question, searchQuery, expandKeywords, excludeKeywords,
+        log.info("查询改写 | 原始: {} | 改写: {} | 扩展词: {} | 子查询: {} | 置信度: {} | 路径: {} | 策略: {}",
+                question, searchQuery, expandKeywords,
                 subQueries != null ? subQueries.size() : 0,
                 String.format("%.2f", rewriteResult.getConfidence()), rewriteResult.getPath(),
                 rewriteResult.getStrategy());
@@ -320,13 +327,13 @@ public class ChatService {
         List<RankedResult> rankedResults;
         boolean multiQueryEnabled = paramValueProvider.getBoolean("queryRewrite.multiQueryEnabled", true);
         if (multiQueryEnabled && subQueries != null && !subQueries.isEmpty()) {
-            rankedResults = multiQueryRetrieve(searchQuery, subQueries, effectiveTopK, SERVER_DEFAULT_MIN_SCORE, expandKeywords, excludeKeywords, kbIds);
+            rankedResults = multiQueryRetrieve(searchQuery, subQueries, effectiveTopK, SERVER_DEFAULT_MIN_SCORE, expandKeywords, kbIds);
             log.info("多子查询检索: {} 个子查询, 合并后 {} 个片段", subQueries.size(), rankedResults.size());
         } else {
             if (subQueries != null && !subQueries.isEmpty() && !multiQueryEnabled) {
                 log.info("多子查询检索已禁用，回退单查询: {} 个子查询被忽略", subQueries.size());
             }
-            rankedResults = retrievalCoordinator.retrieveSegments(searchQuery, effectiveTopK, SERVER_DEFAULT_MIN_SCORE, expandKeywords, excludeKeywords, kbIds);
+            rankedResults = retrievalCoordinator.retrieveSegments(searchQuery, effectiveTopK, SERVER_DEFAULT_MIN_SCORE, expandKeywords, kbIds);
             log.info("检索到 {} 个相关文档片段", rankedResults.size());
         }
         List<TextSegment> segments = rankedResults.stream()
@@ -334,6 +341,24 @@ public class ChatService {
                 .collect(Collectors.toList());
         // 片段引用 → 检索分数映射（用于 SourceSegment.score，score 不在 metadata 中）
         Map<TextSegment, Double> scoreMap = buildScoreMap(rankedResults);
+
+        // 步骤1.5：系统级拒答判定（参数 retrieval.refusalEnabled 默认关闭，关闭时行为与原先一致）
+        RefusalDecider.Decision refusal = refusalDecider.decide(false, rankedResults.size(),
+                topRerankScore(rankedResults), topVectorScore(rankedResults));
+        if (refusal.refused()) {
+            String answer = refusalText();
+            String refusalMessageId = UUID.randomUUID().toString();
+            log.info("系统级拒答：reason={}, 命中片段={}", refusal.reason(), rankedResults.size());
+            saveMessageWithMemory(sessionId, refusalMessageId, question, buildPrompt("", question),
+                    answer, List.of(), chatMemory, userId, kbId);
+            return HaiChatResponse.builder()
+                    .sessionId(sessionId)
+                    .messageId(refusalMessageId)
+                    .answer(answer)
+                    .sources(List.of())
+                    .sourceSegments(List.of())
+                    .build();
+        }
 
         // 步骤2：构建上下文（父块自动合并 + 条数上限 top N + Token 预算三重约束）
         List<PromptUnit> promptUnits = autoMergeService.merge(segments);
@@ -430,22 +455,21 @@ public class ChatService {
 
                 String searchQuery = rewriteResult.getRewrittenQuery();
                 List<String> expandKeywords = rewriteResult.getExpandKeywords();
-                List<String> excludeKeywords = rewriteResult.getExcludeKeywords();
                 List<String> subQueries = rewriteResult.getSubQueries();
-                log.info("查询改写(stream) | 原始: {} | 改写: {} | 扩展词: {} | 排除词: {} | 子查询: {}",
-                        question, searchQuery, expandKeywords, excludeKeywords,
+                log.info("查询改写(stream) | 原始: {} | 改写: {} | 扩展词: {} | 子查询: {}",
+                        question, searchQuery, expandKeywords,
                         subQueries != null ? subQueries.size() : 0);
 
                 List<RankedResult> rankedResults;
                 boolean multiQueryEnabled = paramValueProvider.getBoolean("queryRewrite.multiQueryEnabled", true);
                 if (multiQueryEnabled && subQueries != null && !subQueries.isEmpty()) {
-                    rankedResults = multiQueryRetrieve(searchQuery, subQueries, effectiveTopK, SERVER_DEFAULT_MIN_SCORE, expandKeywords, excludeKeywords, kbIds);
+                    rankedResults = multiQueryRetrieve(searchQuery, subQueries, effectiveTopK, SERVER_DEFAULT_MIN_SCORE, expandKeywords, kbIds);
                     log.info("多子查询检索(stream): {} 个子查询, 合并后 {} 个片段", subQueries.size(), rankedResults.size());
                 } else {
                     if (subQueries != null && !subQueries.isEmpty() && !multiQueryEnabled) {
                         log.info("多子查询检索已禁用(stream)，回退单查询: {} 个子查询被忽略", subQueries.size());
                     }
-                    rankedResults = retrievalCoordinator.retrieveSegments(searchQuery, effectiveTopK, SERVER_DEFAULT_MIN_SCORE, expandKeywords, excludeKeywords, kbIds);
+                    rankedResults = retrievalCoordinator.retrieveSegments(searchQuery, effectiveTopK, SERVER_DEFAULT_MIN_SCORE, expandKeywords, kbIds);
                     log.info("检索到(stream) {} 个相关文档片段", rankedResults.size());
                 }
 
@@ -454,6 +478,28 @@ public class ChatService {
                         .collect(Collectors.toList());
                 // 片段引用 → 检索分数映射（用于 SourceSegment.score，score 不在 metadata 中）
                 final Map<TextSegment, Double> scoreMap = buildScoreMap(rankedResults);
+
+                // 系统级拒答：证据不足时不调用 LLM，按正常 SSE 事件序列返回拒答文案
+                RefusalDecider.Decision refusal = refusalDecider.decide(false, rankedResults.size(),
+                        topRerankScore(rankedResults), topVectorScore(rankedResults));
+                if (refusal.refused()) {
+                    String answer = refusalText();
+                    emitter.send(SseEmitter.event()
+                            .name("start")
+                            .data("{\"sessionId\":\"" + sessionId + "\",\"messageId\":\"" + messageId + "\"}"));
+                    sendSourcesEvent(emitter, List.of(), "sources");
+                    emitter.send(SseEmitter.event()
+                            .name("token")
+                            .data(Json.toJson(Map.of("t", answer))));
+                    emitter.send(SseEmitter.event()
+                            .name("done")
+                            .data("{\"sessionId\":\"" + sessionId + "\"}"));
+                    saveMessageWithMemory(sessionId, messageId, question, buildPrompt("", question),
+                            answer, List.of(), chatMemory, userId, kbId);
+                    log.info("系统级拒答(stream)：reason={}, 命中片段={}", refusal.reason(), rankedResults.size());
+                    emitter.complete();
+                    return;
+                }
 
                 ContextBuildResult contextResult = buildContextWithinBudget(
                         autoMergeService.merge(segments), contextBudget, maxChunks);
@@ -690,6 +736,28 @@ public class ChatService {
             }
         }
         return list;
+    }
+
+    /** top1 精排 logits，未精排时返回 null */
+    private Double topRerankScore(List<RankedResult> rankedResults) {
+        if (rankedResults == null || rankedResults.isEmpty()) {
+            return null;
+        }
+        return rankedResults.get(0).getRerankScore();
+    }
+
+    /** top1 向量余弦相似度，top1 非向量命中时返回 null */
+    private Double topVectorScore(List<RankedResult> rankedResults) {
+        if (rankedResults == null || rankedResults.isEmpty()) {
+            return null;
+        }
+        return rankedResults.get(0).getVectorScore();
+    }
+
+    /** 拒答文案：优先取 Prompt 管理中的 rag.refusal，未配置时使用兜底文案 */
+    private String refusalText() {
+        String text = promptValueProvider.getText("rag.refusal", DEFAULT_REFUSAL_TEXT);
+        return text == null || text.isBlank() ? DEFAULT_REFUSAL_TEXT : text;
     }
 
     /** 构建片段引用 → 检索分数的映射（IdentityHashMap，按对象引用匹配，避免文本相同导致覆盖） */
@@ -1234,9 +1302,9 @@ public class ChatService {
      */
     private List<RankedResult> multiQueryRetrieve(
             String rerankQuery, List<String> subQueries, int totalTopK, double minScore,
-            List<String> expandKeywords, List<String> excludeKeywords, Set<Long> kbIds) {
+            List<String> expandKeywords, Set<Long> kbIds) {
         return retrievalCoordinator.retrieveSegmentsMultiQuery(
-                rerankQuery, subQueries, totalTopK, minScore, expandKeywords, excludeKeywords, kbIds);
+                rerankQuery, subQueries, totalTopK, minScore, expandKeywords, kbIds);
     }
 
     /**

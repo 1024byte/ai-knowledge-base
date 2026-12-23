@@ -27,7 +27,6 @@ import java.util.regex.Pattern;
  * <ol>
  *   <li><b>归一化规则</b>：命中后把原词替换为标准词（如 讲稿 → 讲义）</li>
  *   <li><b>追加规则</b>：命中后在原词后追加限定串（如 API → API 接口），已追加过则跳过</li>
- *   <li><b>排除关键词提取</b>：正则匹配"不包含/除了/不要"等模式</li>
  *   <li><b>置信度计算</b>：取实际生效规则的最高置信度；无命中 → 0.50</li>
  * </ol>
  *
@@ -47,11 +46,10 @@ public class L1RuleBasedTransformer {
     private static final Pattern ASCII_KEY = Pattern.compile("[A-Za-z0-9_]+");
 
     private final QueryRewriteConfigLoader configLoader;
-    private final KeywordsUtils keywordsUtils;
     private final ChineseTokenizerService tokenizerService;
 
     /**
-     * L1 规则改写：固定映射替换/追加 + 排除关键词提取
+     * L1 规则改写：固定映射替换/追加
      *
      * @param query 原始查询文本（已 trim）
      * @return L1 改写结果
@@ -111,14 +109,9 @@ public class L1RuleBasedTransformer {
         }
         String result = resultBuilder.toString();
 
-        // ========== 3. 排除关键词提取 ==========
-
-        List<String> excludeKeywords = keywordsUtils.extractExcludeKeywords(query);
-
         return QueryRewriteResult.builder()
                 .rewrittenQuery(result)
                 .expandKeywords(Collections.emptyList())
-                .excludeKeywords(excludeKeywords)
                 .confidence(confidence > 0.0 ? confidence : 0.50)
                 .path(RewritePath.L1_RULE)
                 .build();

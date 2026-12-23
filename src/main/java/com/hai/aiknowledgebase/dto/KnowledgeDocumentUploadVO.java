@@ -38,4 +38,7 @@ public class KnowledgeDocumentUploadVO {
 
     /** 创建时间，格式 YYYY-MM-DD HH:mm:ss */
     private String createdAt;
+
+    /** 是否为同库秒传命中：true 表示该知识库内已存在相同文件，本次未创建新记录 */
+    private Boolean duplicated;
 }

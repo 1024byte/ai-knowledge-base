@@ -153,4 +153,22 @@ public class AsyncConfig {
         executor.initialize();
         return executor;
     }
+
+    /**
+     * 语义评分专用线程池
+     * - 与评测运行、Case 生成池隔离：判官调用耗时不可控，不能挤占检索评测队列
+     * - 单线程串行，队列 5 容纳不同运行的语义评分请求
+     */
+    @Bean(name = "evalSemanticTaskExecutor")
+    public ThreadPoolTaskExecutor evalSemanticTaskExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(1);
+        executor.setMaxPoolSize(1);
+        executor.setQueueCapacity(5);
+        executor.setThreadNamePrefix("EvalSemantic-");
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.AbortPolicy());
+        executor.setWaitForTasksToCompleteOnShutdown(false);
+        executor.initialize();
+        return executor;
+    }
 }

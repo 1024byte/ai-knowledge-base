@@ -130,7 +130,6 @@ public class RecallTestService {
         String rewriteFallbackReason = null;
         List<String> rewriteSubQueries = new ArrayList<>();
         List<String> rewriteRetrievalQueries = new ArrayList<>();
-        List<String> rewriteExcludeKeywords = new ArrayList<>();
         if (enableRewrite) {
             long rewriteStart = System.currentTimeMillis();
             QueryRewriteResult rewriteResult = queryRewriteService.rewrite(RewriteRequest.builder()
@@ -153,18 +152,7 @@ public class RecallTestService {
             if (rewriteResult.getRetrievalQueries() != null) {
                 rewriteRetrievalQueries = new ArrayList<>(rewriteResult.getRetrievalQueries());
             }
-            if (rewriteResult.getExcludeKeywords() != null) {
-                rewriteExcludeKeywords = new ArrayList<>(rewriteResult.getExcludeKeywords());
-            }
         }
-
-        // 排除关键词：请求手填 ∪ 改写产出（对齐生产链路阶段2，空表示不过滤）
-        Set<String> mergedExclude = new LinkedHashSet<>();
-        if (request.getExcludeKeywords() != null) {
-            mergedExclude.addAll(request.getExcludeKeywords());
-        }
-        mergedExclude.addAll(rewriteExcludeKeywords);
-        List<String> excludeKeywords = mergedExclude.isEmpty() ? null : new ArrayList<>(mergedExclude);
 
         // 2. BM25 分词结果（vector 策略返回空数组；分词口径与实际检索 query 一致）
         List<String> tokens = "vector".equals(strategy)
@@ -181,14 +169,14 @@ public class RecallTestService {
         if (evalMultiQuery) {
             multiQueryResults = retrievalCoordinator.retrieveSegmentsMultiQuery(
                     searchQuery, rewriteSubQueries, topK, threshold,
-                    Collections.emptyList(), excludeKeywords, kbIds);
+                    Collections.emptyList(), kbIds);
             log.info("召回测试多查询检索: 主查询={}, 子查询数={}, 合并结果={}",
                     searchQuery, rewriteSubQueries.size(),
                     multiQueryResults == null ? 0 : multiQueryResults.size());
         } else {
             trace = retrievalCoordinator.retrieveWithTrace(
                     searchQuery, strategy, topK, threshold, bm25Threshold, kbIds, documentIds,
-                    rrfK, enableRerank, rerankThreshold, excludeKeywords,
+                    rrfK, enableRerank, rerankThreshold,
                     candidateMultiplier, maxCandidates, topN, rerankStage, rerankMaxDocs, candidateCount);
         }
 
@@ -275,7 +263,6 @@ public class RecallTestService {
                 .rewritePath(rewritePath)
                 .rewriteConfidence(rewriteConfidence)
                 .rewriteSubQueries(rewriteSubQueries)
-                .rewriteExcludeKeywords(rewriteExcludeKeywords)
                 .totalMs(totalMs)
                 .vectorMs(trace == null ? null : trace.getVectorMs())
                 .bm25Ms(trace == null ? null : trace.getBm25Ms())

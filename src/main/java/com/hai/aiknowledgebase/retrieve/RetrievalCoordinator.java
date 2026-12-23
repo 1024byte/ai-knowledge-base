@@ -3,7 +3,6 @@ package com.hai.aiknowledgebase.retrieve;
 import com.hai.aiknowledgebase.annotation.Timed;
 import com.hai.aiknowledgebase.config.ThresholdsConfig;
 import com.hai.aiknowledgebase.exception.BusinessException;
-import com.hai.aiknowledgebase.model.RerankResult;
 import com.hai.aiknowledgebase.model.Reranker;
 import com.hai.aiknowledgebase.service.ParamValueProvider;
 import dev.langchain4j.data.segment.TextSegment;
@@ -92,7 +91,7 @@ public class RetrievalCoordinator {
      * @return 检索到的文档片段列表
      */
     public List<RankedResult> retrieveSegments(String userQuery, int topK) {
-        return retrieveSegments(userQuery, topK, -1, null, null, null);
+        return retrieveSegments(userQuery, topK, -1, null, null);
     }
 
     /**
@@ -102,21 +101,18 @@ public class RetrievalCoordinator {
      * @param topK            返回结果数量上限
      * @param minScore        最低相似度阈值（0.0~1.0），≤0 时使用服务端默认值
      * @param expandKeywords  扩展关键词（已废弃，由阶段1混合检索的BM25覆盖）
-     * @param excludeKeywords 排除关键词列表
      * @return 按分数降序排列的带分数文档片段列表
      */
     public List<RankedResult> retrieveSegments(String userQuery, int topK,
                                                double minScore,
-                                               List<String> expandKeywords,
-                                               List<String> excludeKeywords) {
-        return retrieveSegments(userQuery, topK, minScore, expandKeywords, excludeKeywords, null);
+                                               List<String> expandKeywords) {
+        return retrieveSegments(userQuery, topK, minScore, expandKeywords, null);
     }
 
     @Timed("混合检索+Rerank")
     public List<RankedResult> retrieveSegments(String userQuery, int topK,
                                                double minScore,
                                                List<String> expandKeywords,
-                                               List<String> excludeKeywords,
                                                Set<Long> kbIds) {
         // 向量阈值：请求指定优先，其次全局动态参数，最后 yml 兜底
         double effectiveMinScore = (minScore > 0) ? minScore
@@ -129,8 +125,8 @@ public class RetrievalCoordinator {
                 "rerank.maxDocs", DEFAULT_RERANK_MAX_DOCS));
         long rerankTimeoutMs = paramValueProvider.getInt(
                 "rerank.timeoutMs", (int) reranker.getTimeoutMs());
-        log.info("开始检索，用户查询: {} | topK: {} | minScore: {} | 扩展词: {} | 排除词: {} | kbIds: {} | rerankEnabled: {} | rerankMaxDocs: {} | rerankTimeoutMs: {}",
-                userQuery, topK, effectiveMinScore, expandKeywords, excludeKeywords, kbIds, rerankEnabled, rerankMaxDocs, rerankTimeoutMs);
+        log.info("开始检索，用户查询: {} | topK: {} | minScore: {} | 扩展词: {} | kbIds: {} | rerankEnabled: {} | rerankMaxDocs: {} | rerankTimeoutMs: {}",
+                userQuery, topK, effectiveMinScore, expandKeywords, kbIds, rerankEnabled, rerankMaxDocs, rerankTimeoutMs);
 
         // ===== 阶段1：混合检索（主路径）=====
         // 参数已全局化，多库直接一次混合检索，不再按参数指纹拆库分组
@@ -143,23 +139,21 @@ public class RetrievalCoordinator {
 
         log.info("混合检索召回 {} 个片段", allResults.size());
 
-        // ===== 阶段2~6：排除词过滤 → Rerank → 阈值 → 降权 → 父上下文扩展 =====
+        // ===== 阶段2~3：Rerank → 阈值过滤 =====
         // 抽为统一后处理，供生产单查询链路与多子查询统一精排链路复用，保证行为一致
-        return applyPostProcessing(allResults, userQuery, excludeKeywords);
+        return applyPostProcessing(allResults, userQuery);
     }
 
     /**
      * <h3>统一后处理</h3>
      *
-     * <p>顺序固定为：排除关键词过滤 → Cross-Encoder Rerank → 最终重排序 → 分数阈值过滤。</p>
+     * <p>顺序固定为：Cross-Encoder Rerank → 最终重排序 → 分数阈值过滤。</p>
      *
      * @param allResults      候选片段（混合检索或跨子查询合并结果）
      * @param query           用于精排的查询文本
-     * @param excludeKeywords 排除关键词
      * @return 后处理后的最终结果
      */
-    private List<RankedResult> applyPostProcessing(List<RankedResult> allResults, String query,
-                                                   List<String> excludeKeywords) {
+    private List<RankedResult> applyPostProcessing(List<RankedResult> allResults, String query) {
         boolean rerankEnabled = paramValueProvider.getBoolean(
                 "rerank.enabled", reranker.isEnabled());
         double rerankMinScore = paramValueProvider.getDouble(
@@ -170,11 +164,7 @@ public class RetrievalCoordinator {
         long rerankTimeoutMs = paramValueProvider.getInt(
                 "rerank.timeoutMs", (int) reranker.getTimeoutMs());
 
-        // ===== 阶段2：排除关键词过滤 =====
-        // 对片段分词后精确匹配排除词（避免子串误杀，如排除"Java"误杀"JavaScript"）
-        allResults = rerankOrchestrator.filterByExcludeKeywords(allResults, excludeKeywords);
-
-        // ===== 阶段3：Cross-Encoder Rerank 精排 =====
+        // ===== 阶段2：Cross-Encoder Rerank 精排 =====
         boolean rerankApplied = false;
         if (rerankEnabled && reranker.isAvailable() && !allResults.isEmpty()) {
             rerankApplied = true;
@@ -201,7 +191,7 @@ public class RetrievalCoordinator {
         }
         log.info("分数重排序完成，Top-3 分数: {}", top3Scores(allResults));
 
-        // ===== 阶段4：分数阈值过滤 =====
+        // ===== 阶段3：分数阈值过滤 =====
         allResults = rerankOrchestrator.filterByMinScore(allResults, rerankMinScore);
 
         log.info("最终返回 {} 个片段", allResults.size());
@@ -269,8 +259,8 @@ public class RetrievalCoordinator {
     /**
      * <h3>多子查询检索（合并去重后统一 Rerank）</h3>
      *
-     * <p>与 {@link #retrieveSegments(String, int, double, List, List, Set)} 的差异：
-     * 每个子查询只执行「混合检索 + RRF 融合」，合并去重后统一执行一次排除词过滤、Rerank、
+     * <p>与 {@link #retrieveSegments(String, int, double, List, Set)} 的差异：
+     * 每个子查询只执行「混合检索 + RRF 融合」，合并去重后统一执行一次 Rerank、
      * 阈值过滤、降权与父上下文扩展。</p>
      *
      * <p>动机：Rerank 由单线程执行器串行处理，旧实现每子查询各精排一次，
@@ -284,7 +274,6 @@ public class RetrievalCoordinator {
      * @param totalTopK       最终返回上限（各子查询按 totalTopK/N 分配召回配额）
      * @param minScore        向量最低相似度，≤0 时使用参数管理值
      * @param expandKeywords  扩展关键词（已废弃，仅保持签名一致）
-     * @param excludeKeywords 排除关键词
      * @param kbIds           知识库范围
      * @return 合并去重并统一精排后的结果
      */
@@ -292,13 +281,12 @@ public class RetrievalCoordinator {
     public List<RankedResult> retrieveSegmentsMultiQuery(String rerankQuery, List<String> subQueries,
                                                          int totalTopK, double minScore,
                                                          List<String> expandKeywords,
-                                                         List<String> excludeKeywords,
                                                          Set<Long> kbIds) {
         if (kbIds != null && kbIds.isEmpty()) {
             return new ArrayList<>();
         }
         if (subQueries == null || subQueries.isEmpty()) {
-            return retrieveSegments(rerankQuery, totalTopK, minScore, expandKeywords, excludeKeywords, kbIds);
+            return retrieveSegments(rerankQuery, totalTopK, minScore, expandKeywords, kbIds);
         }
 
         double effectiveMinScore = (minScore > 0) ? minScore
@@ -317,7 +305,7 @@ public class RetrievalCoordinator {
         if (!singleRerank) {
             log.info("multiQuerySingleRerank=false，回退为每子查询完整链路（旧行为）");
             return legacyMultiQueryRetrieve(recallQueries, totalTopK, effectiveMinScore,
-                    expandKeywords, excludeKeywords, kbIds);
+                    expandKeywords, kbIds);
         }
 
         int perQueryTopK = Math.max(3, totalTopK / recallQueries.size());
@@ -363,7 +351,7 @@ public class RetrievalCoordinator {
         candidates.sort((a, b) -> Double.compare(b.getScore(), a.getScore()));
         log.info("召回查询合并去重后候选数: {}", candidates.size());
 
-        List<RankedResult> finalResults = applyPostProcessing(candidates, rerankQuery, excludeKeywords);
+        List<RankedResult> finalResults = applyPostProcessing(candidates, rerankQuery);
         logSubQueryAttribution(recallQueries, includeMainQuery, recalledKeys, recallMs, finalResults, candidates.size());
         return finalResults;
     }
@@ -439,12 +427,12 @@ public class RetrievalCoordinator {
      */
     private List<RankedResult> legacyMultiQueryRetrieve(List<String> subQueries, int totalTopK,
                                                         double minScore, List<String> expandKeywords,
-                                                        List<String> excludeKeywords, Set<Long> kbIds) {
+                                                        Set<Long> kbIds) {
         int perQueryTopK = Math.max(3, totalTopK / subQueries.size());
         List<CompletableFuture<List<RankedResult>>> futures = new ArrayList<>(subQueries.size());
         for (String subQuery : subQueries) {
             futures.add(CompletableFuture.supplyAsync(
-                    () -> retrieveSegments(subQuery, perQueryTopK, minScore, expandKeywords, excludeKeywords, kbIds),
+                    () -> retrieveSegments(subQuery, perQueryTopK, minScore, expandKeywords, kbIds),
                     retrievalVirtualExecutor));
         }
 
@@ -558,7 +546,7 @@ public class RetrievalCoordinator {
      * <p>将向量 / BM25 单路检索、RRF 融合、Rerank 精排统一编排在本服务内，
      * 复用检索原语与精排能力，避免召回测试独立实现重复逻辑。</p>
      *
-     * <p>hybrid 的融合结果依次经过排除关键词过滤、精排（可选）、阈值过滤。
+     * <p>hybrid 的融合结果依次经过精排（可选）、阈值过滤。
      * 这样召回测试观测到的检索行为与智慧问答生产链路一致。开启 Rerank 时，
      * 该精排层同样可挂载在 vector / bm25 单路结果之后。</p>
      *
@@ -572,7 +560,6 @@ public class RetrievalCoordinator {
      * @param rrfK            RRF 平滑系数
      * @param enableRerank    是否启用 Rerank 精排（hybrid / vector / bm25 均可挂载）
      * @param rerankThreshold Rerank 分数阈值（Cross-Encoder 原始 logits）
-     * @param excludeKeywords 排除关键词列表（null/空 表示不过滤）
      * @param candidateMultiplier 候选池倍数（开启 Rerank 时生效）
      * @param maxCandidates       候选池上限（开启 Rerank 时生效）
      * @param topN                最终返回数量（开启 Rerank 时在精排过滤后截取）
@@ -584,7 +571,6 @@ public class RetrievalCoordinator {
                                             double vectorThreshold, double bm25Threshold,
                                             Set<Long> kbIds, Set<Long> documentIds,
                                             int rrfK, boolean enableRerank, double rerankThreshold,
-                                            List<String> excludeKeywords,
                                             int candidateMultiplier, int maxCandidates, int topN,
                                             String rerankStage, int rerankMaxDocsOverride,
                                             int candidateCountOverride) {
@@ -652,24 +638,19 @@ public class RetrievalCoordinator {
             if (needVector && needBm25) {
                 fusion = rankFusion.fuseRanked(vector, bm25, retrieveTopK, rrfK);
             }
-
-            // ===== 排除关键词过滤（对齐生产阶段2）：分词后精确匹配排除词，避免子串误杀 =====
-            fusion = rerankOrchestrator.filterByExcludeKeywords(fusion, excludeKeywords);
         }
 
         List<RerankedResult> rerank = new ArrayList<>();
         Long rerankMs = null;
         boolean rerankApplied = false;
         if (rerankFuse) {
-            // 实验模式：两路各自精排（先做排除词过滤），再 RRF 融合
+            // 实验模式：两路各自精排，再 RRF 融合
             long start = System.currentTimeMillis();
-            List<RankedResult> vectorCandidates =
-                    rerankOrchestrator.filterByExcludeKeywords(vector, excludeKeywords);
-            List<RankedResult> bm25Candidates =
-                    rerankOrchestrator.filterByExcludeKeywords(bm25, excludeKeywords);
             int candidateLimit = rerankCandidateLimit;
-            vectorCandidates = limitRerankCandidates(vectorCandidates, candidateLimit, "rerank_fuse-向量路");
-            bm25Candidates = limitRerankCandidates(bm25Candidates, candidateLimit, "rerank_fuse-BM25路");
+            List<RankedResult> vectorCandidates =
+                    limitRerankCandidates(vector, candidateLimit, "rerank_fuse-向量路");
+            List<RankedResult> bm25Candidates =
+                    limitRerankCandidates(bm25, candidateLimit, "rerank_fuse-BM25路");
             List<RankedResult> vectorReranked = traceRerankToRanked(
                     query, vectorCandidates, rerankThreshold, rerankMaxDocs, rerankTimeoutMs);
             List<RankedResult> bm25Reranked = traceRerankToRanked(

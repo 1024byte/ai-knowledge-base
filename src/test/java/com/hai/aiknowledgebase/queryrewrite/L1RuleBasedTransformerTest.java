@@ -24,9 +24,6 @@ class L1RuleBasedTransformerTest {
     private QueryRewriteConfigLoader configLoader;
 
     @Mock
-    private KeywordsUtils keywordsUtils;
-
-    @Mock
     private ChineseTokenizerService tokenizerService;
 
     private L1RuleBasedTransformer transformer;
@@ -38,7 +35,6 @@ class L1RuleBasedTransformerTest {
         lenient().when(configLoader.getExpandRules()).thenReturn(List.of(
                 new MappingRule("专升本", " 3500词", true, 0.95),
                 new MappingRule("API", " 接口", true, 0.90)));
-        lenient().when(keywordsUtils.extractExcludeKeywords(anyString())).thenReturn(List.of());
         lenient().when(tokenizerService.tokenize(anyString(), org.mockito.ArgumentMatchers.anyBoolean()))
                 .thenAnswer(inv -> {
                     String text = inv.getArgument(0);
@@ -48,7 +44,7 @@ class L1RuleBasedTransformerTest {
                     return List.of();
                 });
 
-        transformer = new L1RuleBasedTransformer(configLoader, keywordsUtils, tokenizerService);
+        transformer = new L1RuleBasedTransformer(configLoader, tokenizerService);
     }
 
     @Test

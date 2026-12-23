@@ -40,8 +40,12 @@ public class EvalRunCaseVO {
     private Double contentRecallAt5;
     private Double contentNdcgAt10;
     private Double contentMrr;
-    /** 生成层评测：答案对标准答案的覆盖率，未启用为 null */
-    private Double answerRecall;
+    /** 是否触发系统级拒答 */
+    private Boolean refused;
+    /** 拒答原因 */
+    private String refusalReason;
+    /** 是否为负样本 Case（tags 含 no-answer，不参与检索指标统计） */
+    private Boolean negative;
     private Long totalMs;
     /** 分阶段耗时：改写 / 向量召回 / 关键词召回 / 重排，未启用为 null */
     private Long rewriteMs;

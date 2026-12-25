@@ -16,7 +16,6 @@ import com.hai.aiknowledgebase.model.ModelProfile;
 import com.hai.aiknowledgebase.model.ModelProviderType;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
 
@@ -28,8 +27,8 @@ import java.util.concurrent.*;
  *
  * <h2>职责</h2>
  * 调用模型配置中心中 {@code REWRITE} 类型的模型对用户查询进行改写，
- * 模型既可以是本地 Ollama 小模型，也可以是云端模型（通义 / DeepSeek 等），
- * 具体由 model_config 决定，因此本类不绑定部署形态。
+ * 模型完全由 model_config 决定（当前使用云端模型，本地 Ollama 改写链路已移除），
+ * 本类不绑定具体供应商。
  *
  * <h2>改写 Prompt 策略</h2>
  * <ul>
@@ -81,12 +80,10 @@ public class LlmQueryRewriter {
     /** Token 消耗计量（系统看板数据源） */
     private final TokenUsageRecorder tokenUsageRecorder;
 
-    /** 超时兜底值，运行时以参数管理 queryRewrite.llmTimeoutMs 优先 */
-    @Value("${query-rewrite.local-llm.rewrite-timeout-ms:3000}")
-    private long rewriteTimeoutMs;
-
-    @Value("${query-rewrite.local-llm.enabled:false}")
-    private boolean enabled;
+    /** LLM 改写开关兜底值：参数管理 queryRewrite.llm.enabled 缺失时使用 */
+    private static final boolean DEFAULT_LLM_REWRITE_ENABLED = true;
+    /** 单次改写超时兜底值（毫秒）：参数管理 queryRewrite.llmTimeoutMs 缺失时使用 */
+    private static final int DEFAULT_REWRITE_TIMEOUT_MS = 3000;
 
     /** 查询改写专用线程池，用于 LLM 调用的超时控制 */
     private final ThreadPoolTaskExecutor rewriteTaskExecutor;
@@ -116,7 +113,7 @@ public class LlmQueryRewriter {
      */
     public boolean isAvailable() {
         return chatModelProvider.isRewriteConfigured()
-                && paramValueProvider.getBoolean("queryRewrite.llm.enabled", enabled);
+                && paramValueProvider.getBoolean("queryRewrite.llm.enabled", DEFAULT_LLM_REWRITE_ENABLED);
     }
 
     /**
@@ -253,8 +250,8 @@ public class LlmQueryRewriter {
     }
 
     private String callWithTimeout(String prompt) {
-        // 超时时间：参数管理热更优先，yml 兜底
-        long timeoutMs = paramValueProvider.getInt("queryRewrite.llmTimeoutMs", (int) rewriteTimeoutMs);
+        // 超时时间：参数管理热更优先，常量兜底
+        long timeoutMs = paramValueProvider.getInt("queryRewrite.llmTimeoutMs", DEFAULT_REWRITE_TIMEOUT_MS);
         // Prompt 模板：DB APPLIED 版本优先，Java 硬编码 REWRITE_SYSTEM_PROMPT 兜底
         String systemPrompt = promptValueProvider.getText("rewrite.system", REWRITE_SYSTEM_PROMPT);
         Future<String> future = rewriteTaskExecutor.submit(() -> {

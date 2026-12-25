@@ -29,6 +29,8 @@ import com.hai.aiknowledgebase.mapper.KnowledgeBaseMapper;
 import com.hai.aiknowledgebase.mapper.KnowledgeDocumentChunkMapper;
 import com.hai.aiknowledgebase.dto.eval.EvalReferenceDraftRequest;
 import com.hai.aiknowledgebase.dto.eval.EvalReferenceDraftVO;
+import com.hai.aiknowledgebase.dto.eval.EvalQueryDraftRequest;
+import com.hai.aiknowledgebase.dto.eval.EvalQueryDraftVO;
 import dev.langchain4j.data.segment.TextSegment;
 import com.hai.aiknowledgebase.mapper.KnowledgeDocumentMapper;
 import com.hai.aiknowledgebase.mapper.UserMapper;
@@ -46,8 +48,10 @@ import java.io.IOException;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -80,6 +84,7 @@ public class EvalDatasetService {
     private final KbPermissionService kbPermissionService;
     private final EvalCaseGenerateExecutor generateExecutor;
     private final EvalAnswerGenerator answerGenerator;
+    private final EvalCaseGenerator caseGenerator;
 
     private final ObjectMapper objectMapper = JsonbTypeHandler.mapper();
 
@@ -123,6 +128,7 @@ public class EvalDatasetService {
         detail.setName(base.getName());
         detail.setDescription(base.getDescription());
         detail.setCaseCount(base.getCaseCount());
+        detail.setReviewedCaseCount(base.getReviewedCaseCount());
         detail.setLastRunAt(base.getLastRunAt());
         detail.setLastRunState(base.getLastRunState());
         detail.setCreatedAt(base.getCreatedAt());
@@ -249,6 +255,8 @@ public class EvalDatasetService {
                 .relevantDocumentIds(request.getRelevantDocumentIds())
                 .relevantChunkIds(normalizeIds(request.getRelevantChunkIds()))
                 .referenceAnswer(request.getReferenceAnswer())
+                .caseType(normalizeCaseType(request.getCaseType()))
+                .reviewed(true)
                 .tags(tags)
                 .sortOrder(request.getSortOrder() == null ? 0 : request.getSortOrder())
                 .createdAt(LocalDateTime.now())
@@ -280,6 +288,8 @@ public class EvalDatasetService {
                         .relevantDocumentIds(request.getRelevantDocumentIds())
                         .relevantChunkIds(normalizeIds(request.getRelevantChunkIds()))
                         .referenceAnswer(request.getReferenceAnswer())
+                        .caseType(normalizeCaseType(request.getCaseType()))
+                        .reviewed(true)
                         .tags(tags)
                         .sortOrder(request.getSortOrder() == null ? 0 : request.getSortOrder())
                         .createdAt(LocalDateTime.now())
@@ -323,6 +333,16 @@ public class EvalDatasetService {
         if (request.getReferenceAnswer() != null) {
             evalCase.setReferenceAnswer(request.getReferenceAnswer());
         }
+        if (request.getCaseType() != null) {
+            String caseType = normalizeCaseType(request.getCaseType());
+            evalCase.setCaseType(caseType);
+            if (caseType == null) {
+                // MyBatis-Plus 默认忽略 null 字段，清空题型需要显式 SET NULL
+                caseMapper.update(null, new LambdaUpdateWrapper<EvalCase>()
+                        .eq(EvalCase::getId, evalCase.getId())
+                        .set(EvalCase::getCaseType, null));
+            }
+        }
         if (request.getTags() != null) {
             evalCase.setTags(request.getTags());
         }
@@ -339,6 +359,24 @@ public class EvalDatasetService {
         evalCase.setIsDeleted(1);
         caseMapper.updateById(evalCase);
         refreshCaseCount(datasetId);
+    }
+
+    /**
+     * 批量确认 Case：自动生成的 Case 默认为待确认，确认后才参与正式跑批。
+     *
+     * @return 实际更新的条数（不存在或已删除的 id 会被忽略）
+     */
+    @Transactional
+    public int reviewCases(Long datasetId, List<Long> caseIds) {
+        requireDataset(datasetId);
+        if (caseIds == null || caseIds.isEmpty()) {
+            throw new BusinessException(400, "参数校验失败：caseIds 不能为空");
+        }
+        return caseMapper.update(null, new LambdaUpdateWrapper<EvalCase>()
+                .eq(EvalCase::getDatasetId, datasetId)
+                .in(EvalCase::getId, caseIds)
+                .eq(EvalCase::getIsDeleted, 0)
+                .set(EvalCase::getReviewed, true));
     }
 
     // ==================== 导入导出 ====================
@@ -387,6 +425,7 @@ public class EvalDatasetService {
                     docIds = deriveDocumentIdsFromChunks(chunkIds);
                 }
                 List<String> tags = readStringList(node.path("tags"));
+                String caseType = normalizeCaseType(node.path("case_type").asText(null));
                 validateCase(dataset, query, docIds, tags);
                 validateChunkIds(docIds, chunkIds);
                 caseMapper.insert(EvalCase.builder()
@@ -395,6 +434,8 @@ public class EvalDatasetService {
                         .relevantDocumentIds(docIds)
                         .relevantChunkIds(normalizeIds(chunkIds))
                         .referenceAnswer(node.path("reference_answer").asText(null))
+                        .caseType(caseType)
+                        .reviewed(!node.has("reviewed") || node.path("reviewed").asBoolean(true))
                         .tags(tags)
                         .sortOrder(node.path("sort_order").asInt(0))
                         .createdAt(LocalDateTime.now())
@@ -444,6 +485,8 @@ public class EvalDatasetService {
                             .filter(Objects::nonNull)
                             .collect(Collectors.toList()));
             row.put("tags", c.getTags() == null ? List.of() : c.getTags());
+            row.put("case_type", c.getCaseType());
+            row.put("reviewed", c.getReviewed());
             row.put("reference_answer", c.getReferenceAnswer());
             row.put("sort_order", c.getSortOrder());
             rows.add(row);
@@ -467,15 +510,19 @@ public class EvalDatasetService {
      * @param datasetId         目标评测集（必须与文档归属同一知识库）
      * @param documentIds       指定文档；空则用该 KB 下所有已切片文档
      * @param chunksPerDoc      每个文档取多少个 chunk（默认 5）
-     * @param questionsPerChunk 每个 chunk 生成几条问题（1~3，默认 2）
+     * @param questionsPerChunk 每个 chunk 最多生成几条问题（1~3，默认 2）
+     * @param answerMode        标准答案策略：ALL / RATIO / NONE
+     * @param answerRatio       RATIO 模式下的保留比例（0~1）
      * @return 任务 ID
      */
     public Map<String, Object> startGenerate(Long datasetId, List<Long> documentIds,
-                                             Integer chunksPerDoc, Integer questionsPerChunk) {
+                                             Integer chunksPerDoc, Integer questionsPerChunk,
+                                             String answerMode, Double answerRatio) {
         EvalDataset dataset = requireDataset(datasetId);
 
         int perDoc = chunksPerDoc == null ? 5 : Math.max(1, Math.min(20, chunksPerDoc));
         int perChunk = questionsPerChunk == null ? 2 : Math.max(1, Math.min(3, questionsPerChunk));
+        Map<String, Object> planConfig = buildAnswerPolicyConfig(answerMode, answerRatio);
 
         Long active = generateTaskMapper.selectCount(new LambdaQueryWrapper<EvalGenerateTask>()
                 .eq(EvalGenerateTask::getDatasetId, datasetId)
@@ -505,6 +552,7 @@ public class EvalDatasetService {
                 .documentIds(docIds)
                 .chunksPerDoc(perDoc)
                 .questionsPerChunk(perChunk)
+                .planConfig(planConfig)
                 .totalChunks(plan.items().size())
                 .processedChunks(0)
                 .generatedCount(0)
@@ -538,8 +586,28 @@ public class EvalDatasetService {
         return result;
     }
 
-    /** 查询生成任务进度（前端轮询）。 */
-    public Map<String, Object> generateTask(Long taskId) {
+    /**
+     * 构建生成计划快照（仅承载答案策略）；不传答案策略时返回 null，执行器按全部保留处理。
+     */
+    private Map<String, Object> buildAnswerPolicyConfig(String answerMode, Double answerRatio) {
+        if (answerMode == null && answerRatio == null) {
+            return null;
+        }
+        String mode = answerMode == null ? "ALL" : answerMode.trim().toUpperCase(Locale.ROOT);
+        if (!List.of("ALL", "RATIO", "NONE").contains(mode)) {
+            throw new BusinessException(400, "标准答案策略只能是 ALL / RATIO / NONE");
+        }
+        double ratio = answerRatio == null ? 0.7 : answerRatio;
+        if ("RATIO".equals(mode) && (ratio <= 0 || ratio > 1)) {
+            throw new BusinessException(400, "答案保留比例需在 0~1 之间");
+        }
+
+        Map<String, Object> plan = new LinkedHashMap<>();
+        plan.put("answerPolicy", Map.of("mode", mode, "ratio", "RATIO".equals(mode) ? ratio : 1.0));
+        return plan;
+    }
+
+    /** 查询生成任务进度（前端轮询）。 */    public Map<String, Object> generateTask(Long taskId) {
         EvalGenerateTask task = requireGenerateTask(taskId);
         requireDataset(task.getDatasetId());
         return toGenerateTaskVO(task);
@@ -589,8 +657,10 @@ public class EvalDatasetService {
         vo.put("skippedChunks", task.getSkippedChunks());
         vo.put("totalDocs", task.getTotalDocs());
         vo.put("skippedDocs", task.getSkippedDocs());
+        vo.put("skippedDetail", task.getSkippedDetail() == null ? List.of() : task.getSkippedDetail());
         vo.put("chunksPerDoc", task.getChunksPerDoc());
         vo.put("questionsPerChunk", task.getQuestionsPerChunk());
+        vo.put("planConfig", task.getPlanConfig());
         vo.put("errorMessage", task.getErrorMessage());
         vo.put("createdAt", task.getCreatedAt());
         vo.put("finishedAt", task.getFinishedAt());
@@ -718,6 +788,29 @@ public class EvalDatasetService {
     /** 负样本标签：文档中本无答案，期望系统拒答。 */
     public static final String NO_ANSWER_TAG = "no-answer";
 
+    /** 允许的题型；与自动生成器使用的 type 词表保持一致。 */
+    public static final List<String> CASE_TYPES =
+            List.of("fact", "process", "comparison", "multi-hop", "negative-statement");
+
+    /**
+     * 题型归一化：去空格、转小写，空串视为未分类；非白名单值直接拒绝，
+     * 避免自由文本污染按题型聚合的口径。
+     */
+    public static String normalizeCaseType(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String type = raw.trim().toLowerCase(Locale.ROOT);
+        if (type.isEmpty()) {
+            return null;
+        }
+        if (!CASE_TYPES.contains(type)) {
+            throw new BusinessException(400, "参数校验失败：题型只能是 "
+                    + String.join(" / ", CASE_TYPES));
+        }
+        return type;
+    }
+
     /** 是否为负样本 Case（标签含 no-answer，大小写不敏感）。 */
     public static boolean isNegativeCase(List<String> tags) {
         if (tags == null || tags.isEmpty()) {
@@ -737,7 +830,8 @@ public class EvalDatasetService {
         if (request == null || request.getQuery() == null || request.getQuery().isBlank()) {
             throw new BusinessException(400, "请先填写问题，再生成标准答案");
         }
-        List<KnowledgeDocumentChunk> chunks = resolveDraftChunks(dataset, request);
+        List<KnowledgeDocumentChunk> chunks = resolveDraftChunks(dataset,
+                request.getRelevantChunkIds(), request.getRelevantDocumentIds());
         if (chunks.isEmpty()) {
             throw new BusinessException(400, "请先选择证据切片或相关文档，AI 生成需要依据");
         }
@@ -752,12 +846,40 @@ public class EvalDatasetService {
         return EvalReferenceDraftVO.builder().answer(draft.trim()).build();
     }
 
+    /**
+     * 依据证据切片反推问题草稿。
+     *
+     * <p>与标准答案草稿相反：以切片为输入、问题为输出。必须显式标注证据切片，
+     * 不做文档级退化，避免用整篇文档出题导致问题与标注切片对不上。</p>
+     */
+    public EvalQueryDraftVO generateQueryDraft(Long datasetId, EvalQueryDraftRequest request) {
+        EvalDataset dataset = requireDataset(datasetId);
+        List<Long> chunkIds = request == null ? null : request.getRelevantChunkIds();
+        if (chunkIds == null || chunkIds.isEmpty()) {
+            throw new BusinessException(400, "请先选择证据切片，再让 AI 反推问题");
+        }
+        List<KnowledgeDocumentChunk> chunks = resolveDraftChunks(dataset, chunkIds, List.of());
+        if (chunks.isEmpty()) {
+            throw new BusinessException(400, "所选证据切片不存在或不属于该知识库");
+        }
+        String content = chunks.stream()
+                .map(KnowledgeDocumentChunk::getText)
+                .collect(java.util.stream.Collectors.joining("\n\n"));
+        String draft = caseGenerator.generateQuestionDraft(content, dataset.getKbId(),
+                "query-draft:dataset-" + datasetId);
+        if (draft == null || draft.isBlank()) {
+            throw new BusinessException(400, "问题生成失败，请稍后重试或手动填写");
+        }
+        return EvalQueryDraftVO.builder().query(draft.trim()).build();
+    }
+
     /** 优先取标注的证据切片；未标注时退化为所关联文档的前若干切片。 */
     private List<KnowledgeDocumentChunk> resolveDraftChunks(EvalDataset dataset,
-                                                            EvalReferenceDraftRequest request) {
-        List<Long> chunkIds = request.getRelevantChunkIds() == null
+                                                            List<Long> relevantChunkIds,
+                                                            List<Long> relevantDocumentIds) {
+        List<Long> chunkIds = relevantChunkIds == null
                 ? List.of()
-                : request.getRelevantChunkIds().stream()
+                : relevantChunkIds.stream()
                         .filter(java.util.Objects::nonNull)
                         .distinct()
                         .limit(5)
@@ -765,10 +887,10 @@ public class EvalDatasetService {
         List<KnowledgeDocumentChunk> chunks = chunkIds.isEmpty()
                 ? List.of()
                 : chunkMapper.selectBatchIds(chunkIds);
-        if (chunks.isEmpty() && request.getRelevantDocumentIds() != null
-                && !request.getRelevantDocumentIds().isEmpty()) {
+        if (chunks.isEmpty() && relevantDocumentIds != null
+                && !relevantDocumentIds.isEmpty()) {
             chunks = chunkMapper.selectList(new LambdaQueryWrapper<KnowledgeDocumentChunk>()
-                    .in(KnowledgeDocumentChunk::getDocumentId, request.getRelevantDocumentIds())
+                    .in(KnowledgeDocumentChunk::getDocumentId, relevantDocumentIds)
                     .orderByAsc(KnowledgeDocumentChunk::getId)
                     .last("LIMIT 5"));
         }
@@ -835,6 +957,15 @@ public class EvalDatasetService {
         datasetMapper.updateById(update);
     }
 
+    /** 已确认、可参与跑批的 Case 数。 */
+    private int reviewedCaseCount(Long datasetId) {
+        Long count = caseMapper.selectCount(new LambdaQueryWrapper<EvalCase>()
+                .eq(EvalCase::getDatasetId, datasetId)
+                .eq(EvalCase::getIsDeleted, 0)
+                .eq(EvalCase::getReviewed, true));
+        return count == null ? 0 : count.intValue();
+    }
+
     private EvalRun latestRun(Long datasetId) {
         List<EvalRun> runs = runMapper.selectList(new LambdaQueryWrapper<EvalRun>()
                 .eq(EvalRun::getDatasetId, datasetId)
@@ -851,6 +982,7 @@ public class EvalDatasetService {
                 .name(dataset.getName())
                 .description(dataset.getDescription())
                 .caseCount(dataset.getCaseCount())
+                .reviewedCaseCount(reviewedCaseCount(dataset.getId()))
                 .lastRunAt(lastRun == null ? null
                         : (lastRun.getFinishedAt() != null ? lastRun.getFinishedAt() : lastRun.getStartedAt()))
                 .lastRunState(lastRun == null ? null : lastRun.getState())
@@ -875,6 +1007,8 @@ public class EvalDatasetService {
                 .relevantDocumentIds(evalCase.getRelevantDocumentIds())
                 .relevantChunkIds(evalCase.getRelevantChunkIds())
                 .referenceAnswer(evalCase.getReferenceAnswer())
+                .caseType(evalCase.getCaseType())
+                .reviewed(evalCase.getReviewed())
                 .relevantDocuments(briefs)
                 .tags(evalCase.getTags())
                 .sortOrder(evalCase.getSortOrder())

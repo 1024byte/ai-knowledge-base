@@ -5,10 +5,13 @@ import com.hai.aiknowledgebase.dto.eval.EvalAblationVO;
 import com.hai.aiknowledgebase.dto.eval.EvalBaselineRequest;
 import com.hai.aiknowledgebase.dto.eval.EvalBaselineVO;
 import com.hai.aiknowledgebase.dto.eval.EvalCaseRequest;
+import com.hai.aiknowledgebase.dto.eval.EvalCaseReviewRequest;
 import com.hai.aiknowledgebase.dto.eval.EvalComparisonVO;
 import com.hai.aiknowledgebase.dto.eval.EvalDatasetVO;
 import com.hai.aiknowledgebase.dto.eval.EvalReferenceDraftRequest;
 import com.hai.aiknowledgebase.dto.eval.EvalReferenceDraftVO;
+import com.hai.aiknowledgebase.dto.eval.EvalQueryDraftRequest;
+import com.hai.aiknowledgebase.dto.eval.EvalQueryDraftVO;
 import com.hai.aiknowledgebase.dto.eval.EvalRunCaseDetailVO;
 import com.hai.aiknowledgebase.dto.eval.EvalRunCreateRequest;
 import com.hai.aiknowledgebase.dto.eval.EvalRunDetailVO;
@@ -103,13 +106,17 @@ public class EvaluationController {
      * @param datasetId 目标评测集
      * @param request   documentIds 可选（空=用该 KB 下全部已切片文档）；
      *                  chunksPerDoc 默认 5（范围 1~20）；
-     *                  questionsPerChunk 默认 2（范围 1~3）
+     *                  questionsPerChunk 默认 2（范围 1~3）；
+     *                  answerPolicy 可选（标准答案保留策略）
      */
     @PostMapping("/datasets/{id}/cases/generate")
     public Result<Map<String, Object>> generateCases(@PathVariable Long id,
                                                      @RequestBody GenerateRequest request) {
+        AnswerPolicy policy = request.answerPolicy();
         return Result.success(datasetService.startGenerate(
-                id, request.documentIds(), request.chunksPerDoc(), request.questionsPerChunk()));
+                id, request.documentIds(), request.chunksPerDoc(), request.questionsPerChunk(),
+                policy == null ? null : policy.mode(),
+                policy == null ? null : policy.ratio()));
     }
 
     @GetMapping("/generate-tasks/{taskId}")
@@ -129,6 +136,13 @@ public class EvaluationController {
         return Result.success(datasetService.generateReferenceDraft(id, request));
     }
 
+    /** 依据所选证据切片反推问题草稿：只返回文本，不落库。 */
+    @PostMapping("/datasets/{id}/cases/query-draft")
+    public Result<EvalQueryDraftVO> queryDraft(@PathVariable Long id,
+                                               @RequestBody EvalQueryDraftRequest request) {
+        return Result.success(datasetService.generateQueryDraft(id, request));
+    }
+
     @PutMapping("/datasets/{id}/cases/{caseId}")
     public Result<Void> updateCase(@PathVariable Long id, @PathVariable Long caseId,
                                    @RequestBody EvalCaseRequest request) {
@@ -140,6 +154,13 @@ public class EvaluationController {
     public Result<Void> deleteCase(@PathVariable Long id, @PathVariable Long caseId) {
         datasetService.deleteCase(id, caseId);
         return Result.success();
+    }
+
+    /** 批量确认 Case：确认后才参与正式跑批。 */
+    @PostMapping("/datasets/{id}/cases/review")
+    public Result<Map<String, Object>> reviewCases(@PathVariable Long id,
+                                                   @RequestBody EvalCaseReviewRequest request) {
+        return Result.success(Map.of("reviewed", datasetService.reviewCases(id, request.getCaseIds())));
     }
 
     @PostMapping("/datasets/{id}/import")
@@ -306,7 +327,12 @@ public class EvaluationController {
     public record GenerateRequest(
             java.util.List<Long> documentIds,
             Integer chunksPerDoc,
-            Integer questionsPerChunk
+            Integer questionsPerChunk,
+            AnswerPolicy answerPolicy
     ) {
+    }
+
+    /** 标准答案策略：ALL / RATIO / NONE。 */
+    public record AnswerPolicy(String mode, Double ratio) {
     }
 }

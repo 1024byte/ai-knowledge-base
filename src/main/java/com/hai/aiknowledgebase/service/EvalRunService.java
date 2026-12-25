@@ -107,9 +107,18 @@ public class EvalRunService {
         List<EvalCase> cases = caseMapper.selectList(new LambdaQueryWrapper<EvalCase>()
                 .eq(EvalCase::getDatasetId, dataset.getId())
                 .eq(EvalCase::getIsDeleted, 0)
+                .eq(EvalCase::getReviewed, true)
                 .orderByAsc(EvalCase::getSortOrder)
                 .orderByAsc(EvalCase::getId));
         if (cases.isEmpty()) {
+            Long pending = caseMapper.selectCount(new LambdaQueryWrapper<EvalCase>()
+                    .eq(EvalCase::getDatasetId, dataset.getId())
+                    .eq(EvalCase::getIsDeleted, 0)
+                    .eq(EvalCase::getReviewed, false));
+            if (pending != null && pending > 0) {
+                throw new BusinessException(400, "评测集有 " + pending
+                        + " 条待确认 Case，请先在用例列表确认后再运行");
+            }
             throw new BusinessException(400, "评测集没有可运行的 Case");
         }
         if (cases.size() > MAX_CASES) {
@@ -339,7 +348,7 @@ public class EvalRunService {
         requireRun(runId);
         List<EvalRunCase> cases = listAllCases(runId, null, null, null);
         StringBuilder csv = new StringBuilder("\uFEFF");
-        List<String> header = new ArrayList<>(List.of("caseId", "query", "tags", "negative", "refused",
+        List<String> header = new ArrayList<>(List.of("caseId", "query", "caseType", "tags", "negative", "refused",
                 "refusalReason", "hitLevel", "hit", "firstHitRank", "hit@1", "hit@3", "hit@5", "hit@10",
                 "recall@5", "ndcg@10", "mrr", "totalMs", "rewritePath", "rewrittenQuery",
                 "referenceAnswer", "generatedAnswer", "retrievedCount"));
@@ -357,6 +366,7 @@ public class EvalRunService {
             List<Object> row = new ArrayList<>();
             row.add(c.getCaseId());
             row.add(c.getQuery());
+            row.add(c.getCaseType());
             row.add(join(c.getTags()));
             row.add(EvalDatasetService.isNegativeCase(c.getTags()));
             row.add(c.getRefused());
@@ -411,15 +421,23 @@ public class EvalRunService {
     // ==================== 人工评分底稿（xlsx，双 Sheet） ====================
 
     private static final String[] REVIEW_HEADERS = {
-            "序号", "caseId", "问题", "标签", "负样本", "标准答案", "模型答案",
+            "序号", "caseId", "问题", "标签", "题型", "负样本", "标准答案", "模型答案",
             "系统是否拒答", "拒答原因", "Hit@5", "首个命中排名", "MRR", "NDCG@10", "耗时(ms)",
             "TopN 召回片段（编号 / 分数 / 精排分 / 来源 / 正文）",
             "【人工】忠实度(0/1/2)", "【人工】引用准确性(0/1/2)", "【人工】拒答判定",
             "【人工】否定型是否错误肯定", "备注"
     };
 
-    /** 人工评分列起始下标：前 15 列由系统生成，后 5 列留给评分人 */
-    private static final int REVIEW_MANUAL_START = 15;
+    /** 人工评分列起始下标：前 16 列由系统生成，后 5 列留给评分人 */
+    private static final int REVIEW_MANUAL_START = 16;
+
+    /** 题型中文名，与前端 caseTypeLabel 保持一致；空值统一显示未分类。 */
+    private static final Map<String, String> CASE_TYPE_LABELS = Map.of(
+            "fact", "事实型",
+            "process", "流程型",
+            "comparison", "对比型",
+            "multi-hop", "多跳型",
+            "negative-statement", "否定型");
 
     /**
      * 导出人工评分底稿：Sheet1 为逐题证据 + 空白评分列，Sheet2 为评分标准与汇总公式。
@@ -453,7 +471,7 @@ public class EvalRunService {
         header.setHeightInPoints(32);
         for (int i = 0; i < REVIEW_HEADERS.length; i++) {
             Cell cell = header.createCell(i);
-            cell.setCellValue(i == 14
+            cell.setCellValue(i == 15
                     ? "Top" + topN + " 召回片段（编号 / 分数 / 精排分 / 来源 / 正文）"
                     : REVIEW_HEADERS[i]);
             cell.setCellStyle(i >= REVIEW_MANUAL_START ? manualHeaderStyle : headerStyle);
@@ -471,8 +489,9 @@ public class EvalRunService {
                     c.getCaseId(),
                     c.getQuery(),
                     join(c.getTags()),
+                    caseTypeText(c.getCaseType()),
                     EvalDatasetService.isNegativeCase(c.getTags()) ? "是" : "否",
-                    c.getReferenceAnswer(),
+                    referenceAnswerText(c),
                     c.getGeneratedAnswer(),
                     Boolean.TRUE.equals(c.getRefused()) ? "是" : "否",
                     refusalReasonText(c.getRefusalReason()),
@@ -488,23 +507,42 @@ public class EvalRunService {
                 writeReviewCell(cell, values[col]);
                 cell.setCellStyle(bodyStyle);
             }
-            // 人工评分四列留空，仅套用边框与居中
+            // 人工评分五列留空，仅套用边框与居中
             for (int col = REVIEW_MANUAL_START; col < REVIEW_HEADERS.length; col++) {
                 Cell cell = row.createCell(col);
                 cell.setCellStyle(bodyStyle);
             }
         }
 
-        int[] widths = {6, 8, 40, 14, 8, 40, 50, 11, 16, 8, 10, 9, 10, 10, 110, 14, 16, 14, 18, 20};
+        int[] widths = {6, 8, 40, 14, 12, 8, 40, 50, 11, 16, 8, 10, 9, 10, 10, 110, 14, 16, 14, 18, 20};
         for (int i = 0; i < widths.length; i++) {
             sheet.setColumnWidth(i, widths[i] * 256);
         }
         sheet.createFreezePane(3, 1);
 
         // 只允许 0/1/2 的整数评分，避免后续汇总公式取到非法值
-        addIntegerValidation(sheet, 15, 16, maxRow);
-        addListValidation(sheet, 17, maxRow, "正确拒答", "该拒不拒", "误拒", "不适用");
-        addListValidation(sheet, 18, maxRow, "是", "否", "不适用");
+        addIntegerValidation(sheet, 16, 17, maxRow);
+        addListValidation(sheet, 18, maxRow, "正确拒答", "该拒不拒", "误拒", "不适用");
+        addListValidation(sheet, 19, maxRow, "是", "否", "不适用");
+    }
+
+    /** 题型列文案：未分类与未知题型都返回可读文本，避免出现空白单元格。 */
+    private String caseTypeText(String caseType) {
+        if (caseType == null || caseType.isBlank()) {
+            return "未分类";
+        }
+        return CASE_TYPE_LABELS.getOrDefault(caseType, caseType);
+    }
+
+    /**
+     * 标准答案列文案：无标准答案的正样本显式标注，避免评分人误以为漏填。
+     * 负样本本就不该有标准答案，保持留空。
+     */
+    private String referenceAnswerText(EvalRunCase c) {
+        if (c.getReferenceAnswer() != null && !c.getReferenceAnswer().isBlank()) {
+            return c.getReferenceAnswer();
+        }
+        return EvalDatasetService.isNegativeCase(c.getTags()) ? null : "（无标准答案，未纳入语义评分）";
     }
 
     private void buildGuideSheet(XSSFWorkbook workbook) {
@@ -528,17 +566,18 @@ public class EvalRunService {
                 {"否定型判定", "否", "否定型题目，模型正确表达“不支持”", ""},
                 {"否定型判定", "不适用", "非否定型题目", "保持为空也可"},
                 {"", "", "", ""},
-                {"汇总公式", "忠实率", "=COUNTIF(P:P,2)/COUNTA(P:P)", "P 列为忠实度列"},
-                {"汇总公式", "平均忠实度", "=AVERAGE(P:P)", ""},
-                {"汇总公式", "引用准确率", "=COUNTIF(Q:Q,2)/COUNTA(Q:Q)", "Q 列为引用准确性列"},
-                {"汇总公式", "拒答准确率", "=COUNTIF(R:R,\"正确拒答\")/COUNTIF(E:E,\"是\")", "E 列为负样本列"},
-                {"汇总公式", "误拒率", "=COUNTIF(R:R,\"误拒\")/COUNTIF(E:E,\"否\")", ""},
-                {"汇总公式", "否定型误肯定率", "=COUNTIF(S:S,\"是\")/COUNTIF(S:S,\"否\")", "S 列为否定型判定列"},
+                {"汇总公式", "忠实率", "=COUNTIF(Q:Q,2)/COUNTA(Q:Q)", "Q 列为忠实度列"},
+                {"汇总公式", "平均忠实度", "=AVERAGE(Q:Q)", ""},
+                {"汇总公式", "引用准确率", "=COUNTIF(R:R,2)/COUNTA(R:R)", "R 列为引用准确性列"},
+                {"汇总公式", "拒答准确率", "=COUNTIF(S:S,\"正确拒答\")/COUNTIF(F:F,\"是\")", "F 列为负样本列"},
+                {"汇总公式", "误拒率", "=COUNTIF(S:S,\"误拒\")/COUNTIF(F:F,\"否\")", ""},
+                {"汇总公式", "否定型误肯定率", "=COUNTIF(T:T,\"是\")/COUNTIF(T:T,\"否\")", "T 列为否定型判定列"},
                 {"", "", "", ""},
-                {"盲评建议", "隐藏系统指标列", "H~N 列（是否拒答、原因、Hit@5、排名、MRR、NDCG、耗时）", "避免评分人被系统结果引导"},
+                {"盲评建议", "隐藏系统指标列", "I~O 列（是否拒答、原因、Hit@5、排名、MRR、NDCG、耗时）", "避免评分人被系统结果引导"},
                 {"盲评建议", "双人独立评分", "两名评分人各自填写，分歧由第三人仲裁", "可按 (一致数/总数) 或 Cohen's Kappa 报告一致性"},
                 {"口径提醒", "TopN 片段", "多跳/对比型建议导出 Top10，避免第二证据落在 Top5 之外", "导出时可选 Top5 / Top10"},
                 {"口径提醒", "答案质量", "系统不再输出字面覆盖率，答案正确性以人工评分为准", "同义改写会让字面覆盖严重低估，堆砌上下文会虚高"},
+                {"口径提醒", "无标准答案", "标准答案列显示「（无标准答案，未纳入语义评分）」的 Case", "不参与语义评分均值，需人工判断是否需要补齐"},
                 {"口径提醒", "[n] 编号", "导出片段按检索排名排列，与答案中 [n] 可能不一致", "引用准确性按内容判断"},
                 {"口径提醒", "负样本", "评测集中 tags 含 no-answer 的 Case", "不参与 Hit/Recall/MRR/NDCG 统计"}
         };

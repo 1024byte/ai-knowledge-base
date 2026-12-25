@@ -21,6 +21,10 @@ public class EvalCaseVO {
     private List<Long> relevantChunkIds;
     /** 标准答案，用于生成层评测 */
     private String referenceAnswer;
+    /** 题型；空表示未分类 */
+    private String caseType;
+    /** 是否已人工确认；自动生成的 Case 为 false */
+    private Boolean reviewed;
     private List<DocBrief> relevantDocuments;
     private List<String> tags;
     private Integer sortOrder;

@@ -2,18 +2,15 @@ package com.hai.aiknowledgebase.model;
 
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.StreamingChatModel;
-import dev.langchain4j.model.ollama.OllamaChatModel;
-import dev.langchain4j.model.openai.OpenAiChatModel;
-import dev.langchain4j.model.openai.OpenAiStreamingChatModel;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
  * 对话 / 改写模型提供者（热切换入口）。
  *
- * <p>消费方每次调用时向本类取客户端，而不是注入具体 Bean，从而支持运行时切换：
- * 优先使用 {@code model_config} 中的生效配置，未配置或构建失败时回落到 yml 的 bootstrap Bean。</p>
+ * <p>消费方每次调用时向本类取客户端，而不是注入具体 Bean，从而支持运行时切换。
+ * 对话模型只认 {@code model_config} 中的生效配置，不再回落到 yml 的 bootstrap Bean：
+ * 未配置或构建失败时直接抛出异常，避免评测 / 问答悄悄换成另一个模型。</p>
  */
 @Slf4j
 @Component
@@ -22,64 +19,63 @@ public class ChatModelProvider {
     private final ModelProfileResolver profileResolver;
     private final ModelClientFactory clientFactory;
 
-    /** yml bootstrap 兜底：Chat（DeepSeek） */
-    private final OpenAiChatModel fallbackChatModel;
-    /** yml bootstrap 兜底：流式 Chat */
-    private final OpenAiStreamingChatModel fallbackStreamingChatModel;
-
-    /** yml bootstrap 兜底：本地改写模型（可选，未启用本地改写时为 null） */
-    @Autowired(required = false)
-    private OllamaChatModel fallbackRewriteModel;
-
     public ChatModelProvider(ModelProfileResolver profileResolver,
-                             ModelClientFactory clientFactory,
-                             OpenAiChatModel fallbackChatModel,
-                             OpenAiStreamingChatModel fallbackStreamingChatModel) {
+                             ModelClientFactory clientFactory) {
         this.profileResolver = profileResolver;
         this.clientFactory = clientFactory;
-        this.fallbackChatModel = fallbackChatModel;
-        this.fallbackStreamingChatModel = fallbackStreamingChatModel;
     }
 
-    /** 当前生效的对话模型。 */
+    /** 当前生效的对话模型；未配置或构建失败直接报错，不回落到 yml。 */
     public ChatModel chat() {
         ModelProfile profile = safeResolve(ModelBizType.CHAT);
         if (profile == null) {
-            return fallbackChatModel;
+            throw new IllegalStateException(
+                    "未配置生效的对话模型：请在「模型管理」中启用一条 CHAT 类型的模型（model_config.biz_type=CHAT, is_active=true）");
         }
         try {
             return clientFactory.chat(profile);
         } catch (Exception e) {
-            log.warn("构建对话模型失败，回落 yml 配置: {}", e.getMessage());
-            return fallbackChatModel;
+            throw new IllegalStateException(
+                    "构建对话模型失败（" + profileProvider(profile) + "）: " + e.getMessage(), e);
         }
     }
 
-    /** 当前生效的流式对话模型。 */
+    /** 当前生效的流式对话模型；未配置或构建失败直接报错，不回落到 yml。 */
     public StreamingChatModel streaming() {
         ModelProfile profile = safeResolve(ModelBizType.CHAT);
         if (profile == null) {
-            return fallbackStreamingChatModel;
+            throw new IllegalStateException(
+                    "未配置生效的对话模型：请在「模型管理」中启用一条 CHAT 类型的模型（model_config.biz_type=CHAT, is_active=true）");
         }
         try {
             return clientFactory.streaming(profile);
         } catch (Exception e) {
-            log.warn("构建流式对话模型失败，回落 yml 配置: {}", e.getMessage());
-            return fallbackStreamingChatModel;
+            throw new IllegalStateException(
+                    "构建流式对话模型失败（" + profileProvider(profile) + "）: " + e.getMessage(), e);
         }
     }
 
-    /** 当前生效的查询改写模型；不可用时返回 null。 */
+    /** 报错文案里带上供应商与模型名，便于定位是哪条配置有问题。 */
+    private String profileProvider(ModelProfile profile) {
+        try {
+            return profile.getProvider() + "/" + profile.getModelName();
+        } catch (Exception e) {
+            return "profile#" + profile.getId();
+        }
+    }
+
+    /** 当前生效的查询改写模型；未配置或构建失败直接报错。 */
     public ChatModel rewrite() {
         ModelProfile profile = safeResolve(ModelBizType.REWRITE);
         if (profile == null) {
-            return fallbackRewriteModel;
+            throw new IllegalStateException(
+                    "未配置生效的查询改写模型：请在「模型管理」中启用一条 REWRITE 类型的模型（model_config.biz_type=REWRITE, is_active=true）");
         }
         try {
             return clientFactory.chat(profile);
         } catch (Exception e) {
-            log.warn("构建改写模型失败，回落 yml 配置: {}", e.getMessage());
-            return fallbackRewriteModel;
+            throw new IllegalStateException(
+                    "构建查询改写模型失败（" + profileProvider(profile) + "）: " + e.getMessage(), e);
         }
     }
 

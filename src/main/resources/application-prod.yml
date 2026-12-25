@@ -5,13 +5,10 @@ spring:
     username: ${DB_USERNAME:admin}
     password: ${DB_PASSWORD:}
 
-# DeepSeek API配置
+# DeepSeek API配置：仅保留 bootstrap 兜底 Key（model_config 中 CHAT 配置缺 Key 时使用）；
+# 地址、模型名、温度统一由 model_config 决定
 deepseek:
   api-key: ${DEEPSEEK_API_KEY:}
-  base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
-  chat-model: ${DEEPSEEK_CHAT_MODEL:deepseek-v4-flash}
-  embedding-model: ${DEEPSEEK_EMBEDDING_MODEL:deepseek-v4-flash}
-  temperature: ${DEEPSEEK_TEMPERATURE:0.7}
 
 # 文档配置
 document:

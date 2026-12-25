@@ -14,6 +14,8 @@ public class EvalCaseRequest {
     private List<Long> relevantChunkIds;
     /** 标准答案，用于生成层评测 */
     private String referenceAnswer;
+    /** 题型：fact/process/comparison/multi-hop/negative-statement；空串表示清空 */
+    private String caseType;
     private List<String> tags;
     private Integer sortOrder;
 

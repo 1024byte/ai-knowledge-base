@@ -314,10 +314,8 @@ public class ModelConfigService {
         if (provider == ModelProviderType.DASHSCOPE && type != ModelBizType.RERANK) {
             throw new BusinessException(400, "DASHSCOPE 原生接口仅支持 RERANK；Chat/改写请使用 OPENAI_COMPAT");
         }
-        if (type == ModelBizType.REWRITE
-                && provider != ModelProviderType.OPENAI_COMPAT
-                && provider != ModelProviderType.OLLAMA) {
-            throw new BusinessException(400, "REWRITE 仅支持 OPENAI_COMPAT / OLLAMA");
+        if (type == ModelBizType.REWRITE && provider != ModelProviderType.OPENAI_COMPAT) {
+            throw new BusinessException(400, "REWRITE 仅支持 OPENAI_COMPAT（本地 Ollama 改写已移除）");
         }
     }
 

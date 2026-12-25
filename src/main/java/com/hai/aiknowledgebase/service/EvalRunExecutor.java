@@ -134,6 +134,9 @@ public class EvalRunExecutor {
             int negativeRefusedCount = 0;
             int positiveCaseCount = 0;
             int falseRefusalCount = 0;
+            // 题型分项：只统计有检索指标的正样本，负样本统一进入拒答统计
+            Map<String, List<EvalMetricsCalculator.CaseMetrics>> typeMetrics = new LinkedHashMap<>();
+            Map<String, List<Long>> typeTimes = new LinkedHashMap<>();
 
             for (EvalCase evalCase : cases) {
                 if (isCanceled(runId, cancelFlag)) {
@@ -153,6 +156,11 @@ public class EvalRunExecutor {
                     EvalMetricsCalculator.ChunkCaseMetrics contentMetrics = negativeCase ? null
                             : EvalMetricsCalculator.contentCaseMetrics(response, goldSet);
                     long totalMs = response.getTotalMs() == null ? 0L : response.getTotalMs();
+                    if (metrics != null) {
+                        String typeKey = caseTypeKey(evalCase.getCaseType());
+                        typeMetrics.computeIfAbsent(typeKey, key -> new ArrayList<>()).add(metrics);
+                        typeTimes.computeIfAbsent(typeKey, key -> new ArrayList<>()).add(totalMs);
+                    }
 
                     // 系统级拒答判定：评测链路由运行配置强制开启，阈值读取参数管理
                     RefusalDecider.Decision refusal = refusalDecider.decide(
@@ -170,13 +178,10 @@ public class EvalRunExecutor {
                     } else if (Boolean.TRUE.equals(run.getConfigSnapshot().getEnableAnswerGeneration())
                             && evalCase.getReferenceAnswer() != null
                             && !evalCase.getReferenceAnswer().isBlank()) {
-                        try {
-                            List<TextSegment> segments = buildSegmentsFromResponse(response);
-                            generatedAnswer = answerGenerator.generateAnswer(
-                                    evalCase.getQuery(), segments, run.getKbId(), "answer:run-" + runId);
-                        } catch (Exception e) {
-                            log.warn("评测答案生成异常: runId={}, caseId={}", runId, evalCase.getId(), e);
-                        }
+                        // 不吞异常：答案生成失败（模型未配置 / 调用报错）直接让该 Case 失败并记录原因
+                        List<TextSegment> segments = buildSegmentsFromResponse(response);
+                        generatedAnswer = answerGenerator.generateAnswer(
+                                evalCase.getQuery(), segments, run.getKbId(), "answer:run-" + runId);
                     }
 
                     if (negativeCase) {
@@ -195,6 +200,7 @@ public class EvalRunExecutor {
                             .runId(runId)
                             .caseId(evalCase.getId())
                             .query(evalCase.getQuery())
+                            .caseType(evalCase.getCaseType())
                             .tags(copy(evalCase.getTags()))
                             .relevantDocumentIds(evalCase.getRelevantDocumentIds())
                             .relevantChunkIds(copy(evalCase.getRelevantChunkIds()))
@@ -261,6 +267,7 @@ public class EvalRunExecutor {
                             .runId(runId)
                             .caseId(evalCase.getId())
                             .query(evalCase.getQuery())
+                            .caseType(evalCase.getCaseType())
                             .tags(copy(evalCase.getTags()))
                             .relevantDocumentIds(evalCase.getRelevantDocumentIds())
                             .relevantChunkIds(copy(evalCase.getRelevantChunkIds()))
@@ -294,6 +301,8 @@ public class EvalRunExecutor {
                 summary.setStageAvgMs(stageLatency.avg());
                 summary.setStageP50Ms(stageLatency.p50());
                 summary.setStageP95Ms(stageLatency.p95());
+                // 按题型聚合：未分类 Case 归入 UNCLASSIFIED，负样本不参与
+                summary.setCaseTypeMetrics(EvalMetricsCalculator.byCaseType(typeMetrics, typeTimes));
                 // 拒答评估：仅负样本参与拒答准确率，正样本参与误拒率
                 summary.setNegativeCaseCount(negativeCaseCount);
                 summary.setNegativeRefusedCount(negativeRefusedCount);
@@ -555,6 +564,11 @@ public class EvalRunExecutor {
 
     private <T> List<T> copy(List<T> values) {
         return values == null ? List.of() : new ArrayList<>(values);
+    }
+
+    /** 题型分组的 key：未分类统一归入 UNCLASSIFIED，避免前端出现空白分组。 */
+    private static String caseTypeKey(String caseType) {
+        return caseType == null || caseType.isBlank() ? "UNCLASSIFIED" : caseType;
     }
 
     private String errorMessage(Exception e) {

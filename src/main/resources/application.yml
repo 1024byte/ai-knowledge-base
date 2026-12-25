@@ -63,19 +63,6 @@ langchain4j:
   tokenizer:
     model-name: gpt-4o-mini   # 或者 gpt-4o, gpt-3.5-turbo 等
 
-# 本地查询改写（Ollama）：yml bootstrap 兜底模型 + 启动预热
-# 注：运行时的开关/超时/保真度已由参数管理 queryRewrite.* 控制（支持热更），不在此重复配置。
-query-rewrite:
-  local-llm:
-    enabled: true                          # 启动期开关：false 则不创建兜底模型与预热任务
-    base-url: http://localhost:11434       # Ollama 服务地址
-    model-name: qwen2.5:3b                 # 模型名称
-    temperature: 0.1                       # 改写需要确定性，越低越好
-    max-tokens: 128                        # 改写结果不需要长文本
-    timeout-ms: 2000                       # 单次调用超时（ms）
-
-
-
 # L1/L2 漏斗纠错超时配置
 corrector:
   l1:

@@ -120,9 +120,11 @@ public class PromptValueProvider {
     @PostConstruct
     public void logStartupStatus() {
         for (String key : new String[]{
-                "rag.system", "rag.user",
+                "rag.system", "rag.user", "rag.refusal",
                 "rewrite.system",
                 "eval.gen.system", "eval.gen.user",
+                "eval.reference.system", "eval.reference.user",
+                "eval.query.system", "eval.query.user",
                 "coref.system", "coref.user"}) {
             try {
                 String dbValue = promptService.resolve(key);

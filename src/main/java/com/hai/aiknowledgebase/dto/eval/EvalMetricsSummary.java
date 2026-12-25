@@ -69,6 +69,9 @@ public class EvalMetricsSummary {
     private Map<String, Long> stageP50Ms;
     private Map<String, Long> stageP95Ms;
 
+    /** 按题型聚合：key 为题型（fact/process/...），未分类为 UNCLASSIFIED */
+    private Map<String, EvalCaseTypeMetrics> caseTypeMetrics;
+
     /** 实际发生有效改写的 Case 占比 */
     private Double rewriteEffectiveRate;
 

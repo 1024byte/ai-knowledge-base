@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.hai.aiknowledgebase.dto.RecallTestResponse;
 import com.hai.aiknowledgebase.dto.eval.EvalMetricsSummary;
 import com.hai.aiknowledgebase.dto.eval.EvalRunConfig;
+import com.hai.aiknowledgebase.dto.eval.EvalSkippedChunk;
 
 import java.util.List;
 import java.util.Map;
@@ -83,6 +84,14 @@ public final class JsonbHandlers {
     /** Map&lt;String, Object&gt;：模型配置的供应商特有参数 */
     public static class ObjectMap extends JsonbTypeHandler<Map<String, Object>> {
         public ObjectMap() {
+            super(new TypeReference<>() {
+            });
+        }
+    }
+
+    /** List&lt;EvalSkippedChunk&gt;：生成任务中跳过片段的明细 */
+    public static class SkippedChunkList extends JsonbTypeHandler<List<EvalSkippedChunk>> {
+        public SkippedChunkList() {
             super(new TypeReference<>() {
             });
         }

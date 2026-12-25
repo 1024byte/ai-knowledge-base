@@ -11,6 +11,7 @@ import com.hai.aiknowledgebase.entity.EvalRunSemanticCase;
 import com.hai.aiknowledgebase.entity.EvalSemanticTask;
 import com.hai.aiknowledgebase.exception.BusinessException;
 import com.hai.aiknowledgebase.mapper.EvalRunMapper;
+import com.hai.aiknowledgebase.mapper.EvalRunCaseMapper;
 import com.hai.aiknowledgebase.mapper.EvalRunSemanticCaseMapper;
 import com.hai.aiknowledgebase.mapper.EvalSemanticTaskMapper;
 import com.hai.aiknowledgebase.security.SecurityUtils;
@@ -44,7 +45,7 @@ public class EvalSemanticService {
     static {
         METRIC_LABELS.put("faithfulness", "忠实度");
         METRIC_LABELS.put("answer_relevancy", "答案相关性");
-        METRIC_LABELS.put("factual_correctness", "事实正确性(F1)");
+        METRIC_LABELS.put("factual_correctness", "事实正确性(覆盖)");
         METRIC_LABELS.put("context_precision", "上下文精度");
         METRIC_LABELS.put("context_recall", "上下文召回");
     }
@@ -52,6 +53,7 @@ public class EvalSemanticService {
     private final EvalSemanticTaskMapper taskMapper;
     private final EvalRunSemanticCaseMapper scoreMapper;
     private final EvalRunMapper runMapper;
+    private final EvalRunCaseMapper runCaseMapper;
     private final EvalBaselineService baselineService;
     private final EvalSemanticExecutor executor;
     private final EvalSemanticClient client;
@@ -134,11 +136,13 @@ public class EvalSemanticService {
                     .enabled(enabled)
                     .state("NONE")
                     .metrics(List.of())
+                    .cases(List.of())
                     .baselineMetrics(List.of())
                     .build();
         }
 
         List<EvalSemanticResultVO.MetricAvg> metrics = aggregate(task.getId());
+        boolean terminal = !"PENDING".equals(task.getState()) && !"RUNNING".equals(task.getState());
         EvalSemanticResultVO.EvalSemanticResultVOBuilder builder = EvalSemanticResultVO.builder()
                 .enabled(enabled)
                 .taskId(task.getId())
@@ -148,6 +152,7 @@ public class EvalSemanticService {
                 .scoredCases(task.getScoredCases())
                 .skippedCases(task.getSkippedCases())
                 .failedCases(task.getFailedCases())
+                .missingReferenceCases(terminal ? missingReferenceCount(runId) : null)
                 .coverage(coverage(task))
                 .judgeModel(task.getJudgeModel())
                 .judgeVersion(task.getJudgeVersion())
@@ -155,6 +160,7 @@ public class EvalSemanticService {
                 .ragasVersion(task.getRagasVersion())
                 .errorMessage(task.getErrorMessage())
                 .metrics(metrics)
+                .cases(caseScores(task.getId(), runId))
                 .baselineMetrics(List.of())
                 .createdAt(task.getCreatedAt())
                 .finishedAt(task.getFinishedAt());
@@ -257,8 +263,79 @@ public class EvalSemanticService {
         return metrics;
     }
 
-    private Double coverage(EvalSemanticTask task) {
-        if (task.getTotalCases() == null || task.getTotalCases() == 0 || task.getScoredCases() == null) {
+    /**
+     * 逐 Case 明细：把长表（Case × 指标）转成一行一个 Case，附带问题原文与失败原因。
+     *
+     * <p>用于在运行详情页定位「是哪条 Case 拉低了均值」，避免只看平均数误判整体质量。</p>
+     */
+    private List<EvalSemanticResultVO.CaseScore> caseScores(Long taskId, Long runId) {
+        List<EvalRunSemanticCase> rows = scoreMapper.selectList(new LambdaQueryWrapper<EvalRunSemanticCase>()
+                .eq(EvalRunSemanticCase::getTaskId, taskId)
+                .orderByAsc(EvalRunSemanticCase::getId));
+        if (rows.isEmpty()) {
+            return List.of();
+        }
+        Map<Long, Map<String, Double>> scoresByCase = new LinkedHashMap<>();
+        Map<Long, String> errorByCase = new LinkedHashMap<>();
+        for (EvalRunSemanticCase row : rows) {
+            if ("error".equals(row.getMetric())) {
+                errorByCase.put(row.getCaseId(), row.getDetail());
+                continue;
+            }
+            if (row.getScore() == null || !METRIC_LABELS.containsKey(row.getMetric())) {
+                continue;
+            }
+            scoresByCase.computeIfAbsent(row.getCaseId(), ignored -> new LinkedHashMap<>())
+                    .put(row.getMetric(), round4(row.getScore()));
+        }
+        Map<Long, String> queryByCase = new LinkedHashMap<>();
+        for (EvalRunCase runCase : runCaseMapper.selectList(new LambdaQueryWrapper<EvalRunCase>()
+                .eq(EvalRunCase::getRunId, runId))) {
+            queryByCase.put(runCase.getCaseId(), runCase.getQuery());
+        }
+        List<Long> caseIds = new ArrayList<>(scoresByCase.keySet());
+        for (Long caseId : errorByCase.keySet()) {
+            if (!caseIds.contains(caseId)) {
+                caseIds.add(caseId);
+            }
+        }
+        caseIds.sort(null);
+        List<EvalSemanticResultVO.CaseScore> cases = new ArrayList<>();
+        for (Long caseId : caseIds) {
+            cases.add(EvalSemanticResultVO.CaseScore.builder()
+                    .caseId(caseId)
+                    .query(queryByCase.get(caseId))
+                    .scores(scoresByCase.getOrDefault(caseId, new LinkedHashMap<>()))
+                    .error(errorByCase.get(caseId))
+                    .build());
+        }
+        return cases;
+    }
+
+    /**
+     * 无标准答案而被排除的 Case 数：正样本、未拒答、执行成功但没有参考答案。
+     *
+     * <p>这类 Case 没有模型答案（答案生成依赖标准答案），既不进入语义评分，
+     * 也不能按 0 分计入均值；在汇总里单列数量，避免把「没评」误读成「答得差」。</p>
+     */
+    private int missingReferenceCount(Long runId) {
+        List<EvalRunCase> cases = runCaseMapper.selectList(new LambdaQueryWrapper<EvalRunCase>()
+                .eq(EvalRunCase::getRunId, runId)
+                .isNull(EvalRunCase::getErrorMessage));
+        int count = 0;
+        for (EvalRunCase evalCase : cases) {
+            if (EvalDatasetService.isNegativeCase(evalCase.getTags())
+                    || Boolean.TRUE.equals(evalCase.getRefused())) {
+                continue;
+            }
+            if (!EvalSemanticExecutor.hasReference(evalCase)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private Double coverage(EvalSemanticTask task) {        if (task.getTotalCases() == null || task.getTotalCases() == 0 || task.getScoredCases() == null) {
             return null;
         }
         return round4((double) task.getScoredCases() / task.getTotalCases());

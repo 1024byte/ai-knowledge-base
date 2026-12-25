@@ -21,6 +21,8 @@ public class EvalDatasetVO {
     private String name;
     private String description;
     private Integer caseCount;
+    /** 已人工确认、可参与跑批的 Case 数 */
+    private Integer reviewedCaseCount;
     private LocalDateTime lastRunAt;
     private String lastRunState;
     private LocalDateTime createdAt;

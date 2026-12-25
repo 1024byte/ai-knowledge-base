@@ -20,49 +20,43 @@ import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 /**
  * 基于文档片段自动生成评测 Case 的问答对生成器。
  *
  * <p>核心思路：拿一个 chunk 的文本喂给 CHAT 模型，让它反向问出
- * "这段内容能回答什么自然语言问题"，并同时给出标准答案与题型。
+ * "这段内容能回答什么自然语言问题"，并同时给出标准答案。
  * 这是评测数据集的常见构造方式（Dify / RAGFlow 均有同类能力）。</p>
  *
- * <p>输出结构已从"字符串数组"升级为"对象数组"，原因是纯问题数组
- * 无法支撑语义评分（缺标准答案）与题型配比统计（缺类型标签）。</p>
+ * <p>输出结构为对象数组而非字符串数组，原因是纯问题数组
+ * 无法支撑语义评分（缺标准答案）。</p>
  */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class EvalCaseGenerator {
 
-    /**
-     * 评测生成系统提示词默认值（DB 未配置 eval.gen.system 时兜底）。
-     *
-     * <p>除 JSON schema 外，这里显式约束 answer / type 字段，
-     * 并列出反例，避免模型退回字符串数组导致标准答案与题型丢失。</p>
-     */
-    private static final String DEFAULT_SYSTEM_PROMPT = """
+    /** 事实型 synthesizer 系统提示词默认值（DB 未配置 eval.gen.system 时兜底）。 */
+    private static final String DEFAULT_FACT_SYSTEM_PROMPT = """
             你是一个评测数据集生成助手。
             输出要求（严格遵守）：
             1. 只输出一个 JSON 数组，元素是对象，形如：
-            [{"question":"问题","answer":"标准答案","type":"fact"}]
-            2. 每个对象必须包含 question、answer、type 三个字段，值均为字符串
-            3. type 只能取：fact（单点事实）、process（步骤流程）、negative-statement（原文明确说明不支持/不包含）
-            4. answer 为 1~2 句要点式短句，必须来自给定内容，不得补充外部知识
+            [{"question":"问题","answer":"标准答案"}]
+            2. 每个对象必须且只能包含 question、answer 两个字段，值均为字符串，不要输出 type 等额外字段
+            3. 只生成单点事实型问题（fact）；步骤流程、对比、多跳、否定型等题型由人工创建，不要生成
+            4. answer 为 2~4 个要点，覆盖问题所需的全部关键事实（含关键数字与限定条件），不要扩写无关背景，不得补充外部知识
             5. 禁止输出 json 代码块标记，禁止任何解释、前后缀、标题
             6. 如果无法生成，输出空数组 []
 
             以下写法均不被接受：
-            - ["问题1","问题2"]（字符串数组，缺少答案与类型）
+            - ["问题1","问题2"]（字符串数组，缺少答案）
             - {"cases":[...]}（外层再包一层对象）
             - 用 json 代码块包裹数组
             """;
 
-    /** 评测生成用户消息模板默认值（占位符 {{count}} / {{content}}） */
-    private static final String DEFAULT_USER_TEMPLATE = """
+    /** 事实型 synthesizer 用户消息模板默认值（占位符 {{count}} / {{content}}） */
+    private static final String DEFAULT_FACT_USER_TEMPLATE = """
             基于下面这段知识内容，生成 {{count}} 条用户可能会问的自然语言问题，并给出标准答案。
 
             出题要求：
@@ -72,20 +66,38 @@ public class EvalCaseGenerator {
             4. 【严禁关键词复述】不得直接使用原文中的连续短语（尤其禁止出现与原文连续重合 8 个字以上的片段）、
                版本号或具体数字；请用同义改写、上位概念或"是什么/为什么/怎么做"的方式提问，
                把原文术语留给答案，而不是写进问题；
-            5. answer 只写 1~2 句要点，必须来自知识内容，不得补充外部信息；
-            6. type 从 fact / process / negative-statement 中选择
-               （negative-statement 表示原文明确说明"不支持/不包含"）。
+            5. answer 写 2~4 个要点，覆盖知识内容中回答该问题所需的全部关键事实（含数字与限定条件），不要扩写无关背景；
+            6. 只生成单点事实型问题（fact），不要生成流程、对比、多跳或否定型题目。
 
             知识内容：
             {{content}}
             """;
 
-    /** 自动生成的一条评测 Case：问题 + 标准答案 + 题型 */
-    public record GeneratedCase(String question, String answer, String type) {
-    }
+    /** 问题草稿提示词：只要问题，不带答案，供用户在编辑框里二次加工 */
+    private static final String DEFAULT_QUERY_SYSTEM_PROMPT = """
+            你是评测数据集出题助手。请只依据【知识内容】反向生成 1 条用户可能会问的中文问题。
 
-    /** 允许的题型；模型输出其他值一律置空，避免污染按题型统计 */
-    private static final List<String> ALLOWED_TYPES = List.of("fact", "process", "negative-statement");
+            ## 规则
+            1. 问题必须能被知识内容直接回答
+            2. 禁止使用"它/该/这个/上述"等依赖上下文的指代
+            3. 聚焦单一事实，不要包含多项提问
+            4. 【严禁关键词复述】不得直接使用原文中的连续短语（尤其禁止出现与原文连续重合 8 个字以上的片段）；
+               请用同义改写、上位概念或"是什么/为什么/怎么做"的方式提问
+            5. 只输出问题本身一行文本，不要输出答案、解释、编号、引号或 Markdown 标记
+            6. 若知识内容不足以出题，输出空字符串
+            """;
+
+    private static final String DEFAULT_QUERY_USER_TEMPLATE = """
+            知识内容：
+            {{content}}
+            """;
+
+    /** 出题草稿送入模型的上下文上限（字符），避免超长导致模型忽略证据 */
+    private static final int QUERY_DRAFT_MAX_CHARS = 6000;
+
+    /** 自动生成的一条评测 Case：问题 + 标准答案 */
+    public record GeneratedCase(String question, String answer) {
+    }
 
     private final ChatModelProvider chatModelProvider;
     /** Prompt 模板动态读取器：eval.gen.* 支持页面热更 */
@@ -96,12 +108,12 @@ public class EvalCaseGenerator {
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     /**
-     * 基于一段片段文本生成若干条评测 Case（问题 + 标准答案 + 题型）。
+     * 按片段生成若干条事实型评测 Case。
      *
-     * @param chunk            片段
-     * @param casesPerChunk    期望生成的 Case 数（1~3）
-     * @param kbId             所属知识库，用于看板按库统计
-     * @param refId            回溯标识（此处为评测集 ID）
+     * @param chunk         片段
+     * @param casesPerChunk 期望生成的 Case 数（1~3）
+     * @param kbId          所属知识库，用于看板按库统计
+     * @param refId         回溯标识（此处为评测集 ID）
      * @return 生成的 Case 列表；模型不可用或解析失败时返回空列表
      */
     public List<GeneratedCase> generateCases(KnowledgeDocumentChunk chunk, int casesPerChunk,
@@ -110,11 +122,11 @@ public class EvalCaseGenerator {
             return List.of();
         }
         int count = Math.max(1, Math.min(3, casesPerChunk));
+        Map<String, String> vars = Map.of("count", String.valueOf(count), "content", chunk.getText());
 
-        String systemPrompt = promptValueProvider.getText("eval.gen.system", DEFAULT_SYSTEM_PROMPT);
-        String prompt = promptValueProvider.getAndRender("eval.gen.user", DEFAULT_USER_TEMPLATE,
-                Map.of("count", String.valueOf(count),
-                        "content", chunk.getText()));
+        // eval.gen.* 已纳管：fact.* 覆写层已移除，直接读统一 key，避免出现界面上看不到的隐藏配置
+        String systemPrompt = promptValueProvider.getText("eval.gen.system", DEFAULT_FACT_SYSTEM_PROMPT);
+        String prompt = promptValueProvider.getAndRender("eval.gen.user", DEFAULT_FACT_USER_TEMPLATE, vars);
 
         try {
             long start = System.currentTimeMillis();
@@ -129,10 +141,59 @@ public class EvalCaseGenerator {
             }
             String text = response.aiMessage().text();
             recordUsage(response, systemPrompt + "\n" + prompt, text, elapsed, kbId, refId);
-            return parseCases(text, count);
+            // 缺答案的候选直接丢弃
+            return parseCases(text, count).stream()
+                    .filter(candidate -> candidate.answer() != null && !candidate.answer().isBlank())
+                    .map(candidate -> new GeneratedCase(candidate.question(), candidate.answer()))
+                    .toList();
         } catch (Exception e) {
             log.warn("生成评测 Case 失败: chunkId={}, error={}", chunk.getId(), e.getMessage());
             return List.of();
+        }
+    }
+
+    /**
+     * 依据证据切片反推一条评测问题草稿（供 Case 编辑时一键填入）。
+     *
+     * <p>与自动生成 Case 的区别：只要问题、不要答案，且在提示词里强制
+     * "不复述原文连续短语"，避免问题里直接出现答案关键词导致检索过于容易。</p>
+     *
+     * @param content 证据切片拼接后的文本
+     * @param kbId    所属知识库，用于看板按库统计
+     * @param refId   回溯标识
+     * @return 问题草稿；模型不可用、解析失败或内容不足时返回 null
+     */
+    public String generateQuestionDraft(String content, Long kbId, String refId) {
+        if (content == null || content.isBlank()) {
+            return null;
+        }
+        String trimmed = content.length() > QUERY_DRAFT_MAX_CHARS
+                ? content.substring(0, QUERY_DRAFT_MAX_CHARS)
+                : content;
+        String systemPrompt = promptValueProvider.getText("eval.query.system", DEFAULT_QUERY_SYSTEM_PROMPT);
+        String prompt = promptValueProvider.getAndRender("eval.query.user", DEFAULT_QUERY_USER_TEMPLATE,
+                Map.of("content", trimmed));
+
+        try {
+            long start = System.currentTimeMillis();
+            ChatResponse response = chatModelProvider.chat().chat(
+                    SystemMessage.from(systemPrompt),
+                    UserMessage.from(prompt));
+            long elapsed = System.currentTimeMillis() - start;
+
+            if (response == null || response.aiMessage() == null) {
+                log.warn("反推评测问题失败：模型返回为空");
+                return null;
+            }
+            String text = response.aiMessage().text();
+            recordUsage(response, systemPrompt + "\n" + prompt, text, elapsed, kbId, refId);
+            List<GeneratedCase> parsed = parseCases(text, 1);
+            String question = parsed.isEmpty() ? null : parsed.get(0).question();
+            log.info("评测问题草稿生成完成: question={}, 耗时={}ms", question, elapsed);
+            return question;
+        } catch (Exception e) {
+            log.warn("反推评测问题失败: {}", e.getMessage());
+            return null;
         }
     }
 
@@ -197,10 +258,6 @@ public class EvalCaseGenerator {
     private static final String[] ANSWER_FIELDS =
             {"answer", "reference", "referenceAnswer", "a"};
 
-    /** 对象元素中可能承载题型的字段名 */
-    private static final String[] TYPE_FIELDS =
-            {"type", "category", "questionType"};
-
     /**
      * 解析模型输出为 Case 列表：优先 JSON 数组，失败则按行兜底。
      *
@@ -223,7 +280,7 @@ public class EvalCaseGenerator {
             }
         }
 
-        // 2. 兜底：按行分割，兼容 Markdown 有序/无序列表；此时没有答案与题型
+        // 2. 兜底：按行分割，兼容 Markdown 有序/无序列表；此时没有标准答案
         return limitAndDedup(parseLines(raw), expectedCount);
     }
 
@@ -306,8 +363,7 @@ public class EvalCaseGenerator {
                 continue;
             }
             String answer = extractField(node, ANSWER_FIELDS);
-            String type = normalizeType(extractField(node, TYPE_FIELDS));
-            result.add(new GeneratedCase(q, answer, type));
+            result.add(new GeneratedCase(q, answer));
         }
         return result;
     }
@@ -363,15 +419,6 @@ public class EvalCaseGenerator {
         return null;
     }
 
-    /** 题型归一化：只接受白名单值，其余置空，避免统计口径被脏值污染。 */
-    private String normalizeType(String raw) {
-        if (raw == null) {
-            return null;
-        }
-        String t = raw.strip().toLowerCase(Locale.ROOT);
-        return ALLOWED_TYPES.contains(t) ? t : null;
-    }
-
     /**
      * 问题有效性校验。
      *
@@ -403,7 +450,7 @@ public class EvalCaseGenerator {
                 continue;
             }
             if (isValidQuestion(cleaned)) {
-                result.add(new GeneratedCase(cleaned, null, null));
+                result.add(new GeneratedCase(cleaned, null));
             }
         }
         return result;

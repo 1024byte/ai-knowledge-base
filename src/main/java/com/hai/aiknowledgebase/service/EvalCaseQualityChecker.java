@@ -46,7 +46,6 @@ public final class EvalCaseQualityChecker {
      */
     public record Result(int maxCommonLength, double bigramRatio, boolean numberCopied,
                          String reason, boolean rejected) {
-
         public static Result pass() {
             return new Result(0, 0, false, null, false);
         }

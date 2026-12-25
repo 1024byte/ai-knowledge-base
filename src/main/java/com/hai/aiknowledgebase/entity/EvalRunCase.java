@@ -35,6 +35,9 @@ public class EvalRunCase {
     private Long caseId;
     private String query;
 
+    /** 题型快照，用于按题型聚合指标 */
+    private String caseType;
+
     @TableField(value = "tags", typeHandler = JsonbHandlers.StringList.class)
     private List<String> tags;
 

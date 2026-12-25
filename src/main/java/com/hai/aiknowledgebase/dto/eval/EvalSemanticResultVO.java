@@ -7,6 +7,7 @@ import lombok.NoArgsConstructor;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 语义评分结果视图。
@@ -34,6 +35,14 @@ public class EvalSemanticResultVO {
     private Integer skippedCases;
     private Integer failedCases;
 
+    /**
+     * 因缺少标准答案被排除在语义均值之外的 Case 数。
+     *
+     * <p>口径：正样本、未被拒答、执行成功但没有参考答案。这些 Case 不能进入答案类指标
+     * 的分母（否则会被当作 0 分压低均值），必须在汇总里显式标注。</p>
+     */
+    private Integer missingReferenceCases;
+
     /** 覆盖率 = 评分成功 Case / 应评 Case */
     private Double coverage;
 
@@ -44,6 +53,9 @@ public class EvalSemanticResultVO {
     private String errorMessage;
 
     private List<MetricAvg> metrics;
+
+    /** 逐 Case 明细：定位是哪条 Case 拉低了均值、错在哪个指标 */
+    private List<CaseScore> cases;
 
     /** 与默认基线的对比；无可比数据时为空 */
     private List<MetricDiff> baselineMetrics;
@@ -75,5 +87,20 @@ public class EvalSemanticResultVO {
         private Double current;
         private Double baseline;
         private Double diff;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class CaseScore {
+        /** 评测 Case ID（eval_case.id） */
+        private Long caseId;
+        /** Case 问题原文，便于直接定位 */
+        private String query;
+        /** 指标键 → 分数；未返回有效分数的指标不出现 */
+        private Map<String, Double> scores;
+        /** 该 Case 的失败原因（判官报错、全部指标无有效分数等） */
+        private String error;
     }
 }

@@ -1,6 +1,7 @@
 package com.hai.aiknowledgebase.service;
 
 import com.hai.aiknowledgebase.dto.RecallTestResponse;
+import com.hai.aiknowledgebase.dto.eval.EvalCaseTypeMetrics;
 import com.hai.aiknowledgebase.dto.eval.EvalMetricsSummary;
 
 import java.util.ArrayList;
@@ -342,6 +343,43 @@ public final class EvalMetricsCalculator {
     private record SubsetAggregate(Map<String, Double> hitRate, Map<String, Double> recall,
                                    Map<String, Double> precision, Double mrr,
                                    Map<String, Double> ndcg) {
+    }
+
+    /**
+     * 按题型聚合文档级指标。
+     *
+     * <p>题型分项只复用单题型内部的宏观平均，不重复计算改写/耗时以外的全局指标；
+     * 没有样本的题型不会出现在结果里。</p>
+     */
+    public static Map<String, EvalCaseTypeMetrics> byCaseType(
+            Map<String, List<CaseMetrics>> metricsByType,
+            Map<String, List<Long>> timesByType) {
+        Map<String, EvalCaseTypeMetrics> result = new LinkedHashMap<>();
+        if (metricsByType == null) {
+            return result;
+        }
+        for (Map.Entry<String, List<CaseMetrics>> entry : metricsByType.entrySet()) {
+            List<CaseMetrics> metrics = entry.getValue();
+            if (metrics == null || metrics.isEmpty()) {
+                continue;
+            }
+            List<Long> times = timesByType == null
+                    ? List.of()
+                    : timesByType.getOrDefault(entry.getKey(), List.of());
+            EvalMetricsSummary summary = aggregate(metrics, times, 0);
+            if (summary == null) {
+                continue;
+            }
+            result.put(entry.getKey(), EvalCaseTypeMetrics.builder()
+                    .caseCount(metrics.size())
+                    .hitRate(summary.getHitRate())
+                    .recall(summary.getRecall())
+                    .mrr(summary.getMrr())
+                    .ndcg(summary.getNdcg())
+                    .avgMs(summary.getAvgMs())
+                    .build());
+        }
+        return result;
     }
 
     /** 切片级 / 内容级共用的子集指标聚合。 */

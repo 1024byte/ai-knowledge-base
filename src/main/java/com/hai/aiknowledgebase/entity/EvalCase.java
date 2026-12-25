@@ -37,6 +37,12 @@ public class EvalCase {
     /** 标准答案，用于生成层评测（答案质量评分）；为空时跳过该 Case 的答案生成 */
     private String referenceAnswer;
 
+    /** 题型：fact/process/comparison/multi-hop/negative-statement；空 = 未分类 */
+    private String caseType;
+
+    /** 是否已人工确认：自动生成默认 false，未确认的 Case 不参与正式跑批 */
+    private Boolean reviewed;
+
     @TableField(value = "tags", typeHandler = JsonbHandlers.StringList.class)
     private List<String> tags;
 

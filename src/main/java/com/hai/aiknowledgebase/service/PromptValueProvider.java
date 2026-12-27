@@ -125,6 +125,14 @@ public class PromptValueProvider {
                 "eval.gen.system", "eval.gen.user",
                 "eval.reference.system", "eval.reference.user",
                 "eval.query.system", "eval.query.user",
+                "eval.query.rule.process", "eval.query.rule.comparison",
+                "eval.query.rule.multi-hop", "eval.query.rule.negative-statement",
+                "eval.judge.overlay",
+                "eval.judge.faithfulness.overlay",
+                "eval.judge.answer_relevancy.overlay",
+                "eval.judge.factual_correctness.overlay",
+                "eval.judge.context_precision.overlay",
+                "eval.judge.context_recall.overlay",
                 "coref.system", "coref.user"}) {
             try {
                 String dbValue = promptService.resolve(key);

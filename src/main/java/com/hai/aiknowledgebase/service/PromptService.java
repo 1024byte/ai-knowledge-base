@@ -103,6 +103,27 @@ public class PromptService {
     }
 
     /**
+     * <h3>解析某 key 的 APPLIED 版本号</h3>
+     *
+     * <p>用于需要落库追溯的场景（如语义评分任务记录覆写层版本）；
+     * 走高频读取路径的内容请用 {@link #resolve}（带 30s 缓存）。</p>
+     *
+     * @param promptKey Prompt 唯一键
+     * @return APPLIED 版本号；DB 未配置时返回 null
+     */
+    public Integer resolveVersionNo(String promptKey) {
+        PromptTemplate tpl = templateMapper.selectOne(new LambdaQueryWrapper<PromptTemplate>()
+                .eq(PromptTemplate::getPromptKey, promptKey));
+        if (tpl == null) {
+            return null;
+        }
+        PromptVersion applied = versionMapper.selectOne(new LambdaQueryWrapper<PromptVersion>()
+                .eq(PromptVersion::getTemplateId, tpl.getId())
+                .eq(PromptVersion::getState, STATE_APPLIED));
+        return applied == null ? null : applied.getVersionNo();
+    }
+
+    /**
      * 变更后主动失效所有缓存（Prompt 总量小，整体清理开销可忽略）。
      */
     public void evictAfterChange() {

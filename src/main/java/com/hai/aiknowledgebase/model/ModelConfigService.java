@@ -135,7 +135,12 @@ public class ModelConfigService {
     /** 当前生效配置的 ID 快照（键为小写业务类型），供评测参数冻结使用。 */
     public Map<String, String> activeIdSnapshot() {
         Map<String, String> ids = new HashMap<>();
-        snapshot.active().forEach((type, cfg) -> ids.put(type.name().toLowerCase(), String.valueOf(cfg.getId())));
+        // EVAL 只服务于离线标注，不属于运行期可比性，不冻结进评测参数快照
+        snapshot.active().forEach((type, cfg) -> {
+            if (type != ModelBizType.EVAL) {
+                ids.put(type.name().toLowerCase(), String.valueOf(cfg.getId()));
+            }
+        });
         return ids;
     }
 
@@ -316,6 +321,9 @@ public class ModelConfigService {
         }
         if (type == ModelBizType.REWRITE && provider != ModelProviderType.OPENAI_COMPAT) {
             throw new BusinessException(400, "REWRITE 仅支持 OPENAI_COMPAT（本地 Ollama 改写已移除）");
+        }
+        if (type == ModelBizType.EVAL && provider != ModelProviderType.OPENAI_COMPAT) {
+            throw new BusinessException(400, "EVAL 仅支持 OPENAI_COMPAT（评测标注走云端兼容接口）");
         }
     }
 

@@ -157,6 +157,9 @@ public class EvalSemanticService {
                 .judgeModel(task.getJudgeModel())
                 .judgeVersion(task.getJudgeVersion())
                 .promptHash(task.getPromptHash())
+                .promptFingerprint(task.getPromptFingerprint())
+                .fingerprintVersion(task.getFingerprintVersion())
+                .judgePromptVersions(task.getJudgePromptVersions())
                 .ragasVersion(task.getRagasVersion())
                 .errorMessage(task.getErrorMessage())
                 .metrics(metrics)
@@ -202,12 +205,9 @@ public class EvalSemanticService {
             builder.compareHint("基线运行尚未执行语义评分").comparable(null);
             return;
         }
-        boolean sameJudge = Objects.equals(task.getJudgeVersion(), baselineTask.getJudgeVersion())
-                && Objects.equals(task.getPromptHash(), baselineTask.getPromptHash())
-                && Objects.equals(task.getRagasVersion(), baselineTask.getRagasVersion());
-        if (!sameJudge) {
-            builder.comparable(false)
-                    .compareHint("判官模型/提示词/ragas 版本与基线不一致，分数不可比");
+        String mismatch = judgeMismatch(task, baselineTask);
+        if (mismatch != null) {
+            builder.comparable(false).compareHint(mismatch);
             return;
         }
         Map<String, Double> baselineAvg = new LinkedHashMap<>();
@@ -231,6 +231,39 @@ public class EvalSemanticService {
         builder.comparable(true)
                 .compareHint(baseline.getName())
                 .baselineMetrics(diffs);
+    }
+
+    /**
+     * 判官口径差异说明：返回 null 表示可比。
+     *
+     * <p>优先报「版本级」差异（ragas / 判官模型），再报提示词指纹差异，
+     * 避免所有差异都归结为一句模糊的「不可比」。旧任务没有 64 位指纹时
+     * 直接判为不可比，防止把提示词变更误读成检索质量变化。</p>
+     */
+    private String judgeMismatch(EvalSemanticTask task, EvalSemanticTask baseline) {
+        if (task.getPromptFingerprint() == null || baseline.getPromptFingerprint() == null) {
+            return "历史任务缺少判官提示词指纹（旧口径），请重新执行语义评分后再对比";
+        }
+        if (!Objects.equals(task.getFingerprintVersion(), baseline.getFingerprintVersion())) {
+            return "指纹口径版本不同（" + nullSafe(baseline.getFingerprintVersion())
+                    + " → " + nullSafe(task.getFingerprintVersion()) + "），请重新执行语义评分后再对比";
+        }
+        if (!Objects.equals(task.getRagasVersion(), baseline.getRagasVersion())) {
+            return "RAGAS 版本与基线不一致（" + nullSafe(baseline.getRagasVersion())
+                    + " → " + nullSafe(task.getRagasVersion()) + "），分数不可比";
+        }
+        if (!Objects.equals(task.getJudgeVersion(), baseline.getJudgeVersion())) {
+            return "判官模型与基线不一致（" + nullSafe(baseline.getJudgeVersion())
+                    + " → " + nullSafe(task.getJudgeVersion()) + "），分数不可比";
+        }
+        if (!Objects.equals(task.getPromptFingerprint(), baseline.getPromptFingerprint())) {
+            return "判官提示词指纹与基线不一致（提示词或指标口径有变更），分数不可比";
+        }
+        return null;
+    }
+
+    private String nullSafe(String value) {
+        return value == null || value.isBlank() ? "空" : value;
     }
 
     private List<EvalSemanticResultVO.MetricAvg> aggregate(Long taskId) {

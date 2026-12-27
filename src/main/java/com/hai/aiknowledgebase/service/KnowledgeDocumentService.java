@@ -2104,6 +2104,9 @@ public class KnowledgeDocumentService {
         knowledgeDocumentChunkMapper.deleteById(original.getId());
         triggerAfterCommit(() -> self.removeChunkVectorAsync(original.getId()));
 
+        // 未触发过向量化的文档，拆分后新片段保持待处理，不隐式产生向量与索引
+        boolean vectorized = doc.getIsVectorized() != null;
+
         // 插入拆分后的新片段，chunkIndex 从原片段序号开始递增
         List<KnowledgeDocumentChunksVO.ChunkItem> result = new java.util.ArrayList<>();
         int baseIndex = original.getChunkIndex() != null ? original.getChunkIndex() : 0;
@@ -2125,17 +2128,19 @@ public class KnowledgeDocumentService {
         renormalizeChunkIndexes(dto.getDocumentId());
         recalcDocumentStats(dto.getDocumentId());
 
-        // 新片段置为待处理 → 向上聚合文档状态 → 异步向量化
-        List<Long> newIds = result.stream().map(KnowledgeDocumentChunksVO.ChunkItem::getId).collect(java.util.stream.Collectors.toList());
-        for (Long id : newIds) {
-            chunkIndexManager.markChunkVectorized(id, VectorStatus.CHUNK_PENDING);
-        }
-        recomputeDocumentVectorStatus(dto.getDocumentId());
-        triggerAfterCommit(() -> {
+        if (vectorized) {
+            // 新片段置为待处理 → 向上聚合文档状态 → 异步向量化
+            List<Long> newIds = result.stream().map(KnowledgeDocumentChunksVO.ChunkItem::getId).collect(java.util.stream.Collectors.toList());
             for (Long id : newIds) {
-                self.revectorizeChunkAsync(id);
+                chunkIndexManager.markChunkVectorized(id, VectorStatus.CHUNK_PENDING);
             }
-        });
+            recomputeDocumentVectorStatus(dto.getDocumentId());
+            triggerAfterCommit(() -> {
+                for (Long id : newIds) {
+                    self.revectorizeChunkAsync(id);
+                }
+            });
+        }
 
         return result;
     }

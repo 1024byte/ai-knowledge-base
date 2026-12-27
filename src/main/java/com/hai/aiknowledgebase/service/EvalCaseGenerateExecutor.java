@@ -197,13 +197,6 @@ public class EvalCaseGenerateExecutor {
         return doc.getFileName() == null ? ("文档#" + doc.getId()) : doc.getFileName();
     }
 
-    /** 自动生成的 Case 统一带 auto-generated 标签；题型写入独立字段 caseType。 */
-    private List<String> buildTags() {
-        List<String> tags = new ArrayList<>(1);
-        tags.add("auto-generated");
-        return tags;
-    }
-
     /** 从全量 chunk 中均匀取样，保证覆盖文档各部分。 */
     private List<KnowledgeDocumentChunk> sampleChunks(List<KnowledgeDocumentChunk> chunks, int count) {
         if (chunks.size() <= count) {
@@ -324,7 +317,7 @@ public class EvalCaseGenerateExecutor {
                                 .referenceAnswer(answer)
                                 .caseType(TYPE_FACT)
                                 .reviewed(false)
-                                .tags(buildTags())
+                                .tags(List.of())
                                 .sortOrder(0)
                                 .createdAt(LocalDateTime.now())
                                 .isDeleted(0)

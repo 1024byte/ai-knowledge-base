@@ -18,6 +18,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -46,6 +47,8 @@ public class EvalSemanticExecutor {
     private final EvalRunSemanticCaseMapper scoreMapper;
     private final EvalSemanticClient client;
     private final ParamValueProvider paramValueProvider;
+    private final PromptValueProvider promptValueProvider;
+    private final PromptService promptService;
     private final ThreadPoolTaskExecutor executor;
 
     private final Map<Long, AtomicBoolean> cancelFlags = new ConcurrentHashMap<>();
@@ -55,12 +58,16 @@ public class EvalSemanticExecutor {
                                 EvalRunSemanticCaseMapper scoreMapper,
                                 EvalSemanticClient client,
                                 ParamValueProvider paramValueProvider,
+                                PromptValueProvider promptValueProvider,
+                                PromptService promptService,
                                 @Qualifier("evalSemanticTaskExecutor") ThreadPoolTaskExecutor executor) {
         this.taskMapper = taskMapper;
         this.runCaseMapper = runCaseMapper;
         this.scoreMapper = scoreMapper;
         this.client = client;
         this.paramValueProvider = paramValueProvider;
+        this.promptValueProvider = promptValueProvider;
+        this.promptService = promptService;
         this.executor = executor;
     }
 
@@ -131,7 +138,13 @@ public class EvalSemanticExecutor {
         String judgeModel = task.getJudgeModel();
         String judgeVersion = task.getJudgeVersion();
         String promptHash = task.getPromptHash();
+        String promptFingerprint = task.getPromptFingerprint();
+        String fingerprintVersion = task.getFingerprintVersion();
         String ragasVersion = task.getRagasVersion();
+        // 覆写层在执行开始时取一次：同一任务内不允许中途换口径，否则指纹与实际评分不一致
+        Map<String, String> judgePromptVersions = new LinkedHashMap<>();
+        Map<String, String> judgePrompts = loadJudgePrompts(judgePromptVersions);
+        persistJudgePromptVersions(taskId, judgePromptVersions);
 
         for (int offset = 0; offset < cases.size(); offset += batchSize) {
             if (isCanceled(taskId)) {
@@ -150,10 +163,12 @@ public class EvalSemanticExecutor {
             if (!scorable.isEmpty()) {
                 try {
                     EvalSemanticScoreResponse response = client.score(endpoint,
-                            buildRequest(task.getRunId(), scorable, topN, maxChars), timeoutMs);
+                            buildRequest(task.getRunId(), scorable, topN, maxChars, judgePrompts), timeoutMs);
                     judgeModel = response.getJudgeModel();
                     judgeVersion = response.getJudgeVersion();
                     promptHash = response.getPromptHash();
+                    promptFingerprint = response.getPromptFingerprint();
+                    fingerprintVersion = response.getFingerprintVersion();
                     ragasVersion = response.getRagasVersion();
                     int[] counted = saveScores(taskId, task.getRunId(), scorable, response);
                     scored += counted[0];
@@ -174,6 +189,8 @@ public class EvalSemanticExecutor {
                     .set(EvalSemanticTask::getJudgeModel, judgeModel)
                     .set(EvalSemanticTask::getJudgeVersion, judgeVersion)
                     .set(EvalSemanticTask::getPromptHash, promptHash)
+                    .set(EvalSemanticTask::getPromptFingerprint, promptFingerprint)
+                    .set(EvalSemanticTask::getFingerprintVersion, fingerprintVersion)
                     .set(EvalSemanticTask::getRagasVersion, ragasVersion)
                     .set(EvalSemanticTask::getErrorMessage, lastError));
         }
@@ -193,6 +210,8 @@ public class EvalSemanticExecutor {
                 .set(EvalSemanticTask::getJudgeModel, judgeModel)
                 .set(EvalSemanticTask::getJudgeVersion, judgeVersion)
                 .set(EvalSemanticTask::getPromptHash, promptHash)
+                .set(EvalSemanticTask::getPromptFingerprint, promptFingerprint)
+                .set(EvalSemanticTask::getFingerprintVersion, fingerprintVersion)
                 .set(EvalSemanticTask::getRagasVersion, ragasVersion)
                 .set(EvalSemanticTask::getErrorMessage, error)
                 .set(EvalSemanticTask::getFinishedAt, LocalDateTime.now()));
@@ -201,7 +220,8 @@ public class EvalSemanticExecutor {
                 taskId, finalState, scored, failed, skipped);
     }
 
-    private EvalSemanticScoreRequest buildRequest(Long runId, List<EvalRunCase> cases, int topN, int maxChars) {
+    private EvalSemanticScoreRequest buildRequest(Long runId, List<EvalRunCase> cases,
+                                                  int topN, int maxChars, Map<String, String> judgePrompts) {
         List<EvalSemanticScoreRequest.CaseItem> items = new ArrayList<>();
         for (EvalRunCase evalCase : cases) {
             items.add(EvalSemanticScoreRequest.CaseItem.builder()
@@ -212,7 +232,53 @@ public class EvalSemanticExecutor {
                     .reference(evalCase.getReferenceAnswer())
                     .build());
         }
-        return EvalSemanticScoreRequest.builder().cases(items).metrics(METRICS).build();
+        return EvalSemanticScoreRequest.builder()
+                .cases(items)
+                .metrics(METRICS)
+                .judgePrompts(judgePrompts.isEmpty() ? null : judgePrompts)
+                .build();
+    }
+
+    /**
+     * 读取判官提示词覆写层（全局 + 指标级）。
+     *
+     * <p>空内容表示不覆写：命令层默认就是空版本，避免为了「没写覆写」也强行拼一段文字。
+     * 同时记录每个 prompt key 的 APPLIED 版本号，落库后能追溯指纹由哪一版指令产生。</p>
+     */
+    private Map<String, String> loadJudgePrompts(Map<String, String> versions) {
+        Map<String, String> overlays = new LinkedHashMap<>();
+        Map<String, String> keys = new LinkedHashMap<>();
+        keys.put("eval.judge.overlay", "global");
+        for (String metric : METRICS) {
+            keys.put("eval.judge." + metric + ".overlay", metric);
+        }
+        for (Map.Entry<String, String> entry : keys.entrySet()) {
+            String text = promptValueProvider.getText(entry.getKey(), "");
+            if (text != null && !text.isBlank()) {
+                overlays.put(entry.getValue(), text.trim());
+            }
+            try {
+                Integer versionNo = promptService.resolveVersionNo(entry.getKey());
+                if (versionNo != null) {
+                    versions.put(entry.getKey(), String.valueOf(versionNo));
+                }
+            } catch (Exception e) {
+                // 版本号只用于事后追溯，读不到不影响评分本身
+                log.debug("读取 Prompt 版本号失败: key={}, reason={}", entry.getKey(), e.getMessage());
+            }
+        }
+        return overlays;
+    }
+
+    /**
+     * 覆写层版本落库：走实体更新以复用 JSONB typeHandler，
+     * UpdateWrapper 的 set 不会带上字段级 typeHandler，直接写 JSONB 会报类型不匹配。
+     */
+    private void persistJudgePromptVersions(Long taskId, Map<String, String> versions) {
+        EvalSemanticTask meta = new EvalSemanticTask();
+        meta.setId(taskId);
+        meta.setJudgePromptVersions(versions);
+        taskMapper.updateById(meta);
     }
 
     /** 取最终生效的检索结果作为判官上下文，与生产链路展示一致。 */

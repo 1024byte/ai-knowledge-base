@@ -132,7 +132,8 @@ public class EvalAnswerGenerator {
             long elapsed = System.currentTimeMillis() - start;
             String answer = response.aiMessage() == null ? null : response.aiMessage().text();
 
-            recordUsage(response, systemPrompt + "\n" + userPrompt, answer, elapsed, kbId, refId);
+            recordUsage(response, systemPrompt + "\n" + userPrompt, answer, elapsed, kbId, refId,
+                    ModelBizType.CHAT);
             log.info("评测答案生成完成: query={}, segments={}, answerLength={}, 耗时={}ms",
                     query, segments.size(), answer == null ? 0 : answer.length(), elapsed);
             return answer;
@@ -173,13 +174,15 @@ public class EvalAnswerGenerator {
             messages.add(SystemMessage.from(systemPrompt));
             messages.add(UserMessage.from(userPrompt));
 
-            ChatModel chatModel = chatModelProvider.chat();
+            // 优先用独立的标注模型（EVAL），未配置时自动回退对话模型
+            ChatModel chatModel = chatModelProvider.evalModel();
             long start = System.currentTimeMillis();
             ChatResponse response = chatModel.chat(messages);
             long elapsed = System.currentTimeMillis() - start;
             String draft = response.aiMessage() == null ? null : response.aiMessage().text();
 
-            recordUsage(response, systemPrompt + "\n" + userPrompt, draft, elapsed, kbId, refId);
+            recordUsage(response, systemPrompt + "\n" + userPrompt, draft, elapsed, kbId, refId,
+                    ModelBizType.EVAL);
             log.info("标准答案草稿生成完成: query={}, segments={}, length={}, 耗时={}ms",
                     question, segments.size(), draft == null ? 0 : draft.length(), elapsed);
             return draft;
@@ -214,11 +217,15 @@ public class EvalAnswerGenerator {
      * <p>与评测集自动生成共用同一业务类型，通过 {@code ref_id} 前缀区分
      * （答案生成为 {@code answer:run-{runId}}，Case 生成沿用原标识）。
      * 优先使用模型返回的真实 usage；缺失时按本地分词估算并标记 {@code isEstimated=true}。</p>
+     *
+     * @param bizType 实际使用的模型槽位：跑批答案固定 CHAT，标准答案草稿为 EVAL（未配置时回退 CHAT）
      */
     private void recordUsage(ChatResponse response, String prompt, String answer,
-                             long latencyMs, Long kbId, String refId) {
+                             long latencyMs, Long kbId, String refId, ModelBizType bizType) {
         try {
-            ModelProfile profile = chatModelProvider.currentProfile(ModelBizType.CHAT);
+            ModelProfile profile = bizType == ModelBizType.EVAL
+                    ? chatModelProvider.evalProfile()
+                    : chatModelProvider.currentProfile(bizType);
             TokenUsage usage = response == null ? null : response.tokenUsage();
 
             int promptTokens;

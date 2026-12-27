@@ -792,6 +792,26 @@ public class EvalDatasetService {
     public static final List<String> CASE_TYPES =
             List.of("fact", "process", "comparison", "multi-hop", "negative-statement");
 
+    /** 问题反推时必须有至少 2 条证据切片的题型：没有第二个对象/第二处信息就出不了题。 */
+    private static final Set<String> QUERY_DRAFT_MIN_TWO_CHUNKS = Set.of("comparison", "multi-hop");
+
+    /** 问题反推时需要放宽切片数上限的题型：跨段信息容易被截断成伪多跳。 */
+    private static final Set<String> QUERY_DRAFT_MULTI_CHUNK = Set.of("process", "comparison", "multi-hop");
+
+    /** 题型中文名：只用于拼接给用户看的错误提示。 */
+    private static final Map<String, String> QUERY_DRAFT_TYPE_LABELS = Map.of(
+            "process", "流程型",
+            "comparison", "对比型",
+            "multi-hop", "多跳型",
+            "negative-statement", "否定型");
+
+    /** 模型判定"证据不足以出该题型"时的针对性提示，避免用户误以为接口故障。 */
+    private static final Map<String, String> QUERY_DRAFT_EMPTY_MESSAGES = Map.of(
+            "process", "所选证据切片未包含可复述的流程步骤，请换切片或改选题型",
+            "comparison", "所选证据切片缺少可对比的两个对象，请换切片或改选题型",
+            "multi-hop", "所选证据切片之间构成不了需要串联两处信息的问题，请换切片或改选题型",
+            "negative-statement", "所选证据切片中没有明确的不支持 / 不适用表述，请换切片或改选题型");
+
     /**
      * 题型归一化：去空格、转小写，空串视为未分类；非白名单值直接拒绝，
      * 避免自由文本污染按题型聚合的口径。
@@ -831,7 +851,7 @@ public class EvalDatasetService {
             throw new BusinessException(400, "请先填写问题，再生成标准答案");
         }
         List<KnowledgeDocumentChunk> chunks = resolveDraftChunks(dataset,
-                request.getRelevantChunkIds(), request.getRelevantDocumentIds());
+                request.getRelevantChunkIds(), request.getRelevantDocumentIds(), 5);
         if (chunks.isEmpty()) {
             throw new BusinessException(400, "请先选择证据切片或相关文档，AI 生成需要依据");
         }
@@ -850,7 +870,8 @@ public class EvalDatasetService {
      * 依据证据切片反推问题草稿。
      *
      * <p>与标准答案草稿相反：以切片为输入、问题为输出。必须显式标注证据切片，
-     * 不做文档级退化，避免用整篇文档出题导致问题与标注切片对不上。</p>
+     * 不做文档级退化，避免用整篇文档出题导致问题与标注切片对不上。
+     * 支持按题型（流程/对比/多跳/否定）出题，对比与多跳至少需要两条切片。</p>
      */
     public EvalQueryDraftVO generateQueryDraft(Long datasetId, EvalQueryDraftRequest request) {
         EvalDataset dataset = requireDataset(datasetId);
@@ -858,31 +879,52 @@ public class EvalDatasetService {
         if (chunkIds == null || chunkIds.isEmpty()) {
             throw new BusinessException(400, "请先选择证据切片，再让 AI 反推问题");
         }
-        List<KnowledgeDocumentChunk> chunks = resolveDraftChunks(dataset, chunkIds, List.of());
+        String caseType = normalizeQueryDraftCaseType(request.getCaseType());
+        List<Long> distinctChunkIds = chunkIds.stream().filter(Objects::nonNull).distinct().toList();
+        if (caseType != null && QUERY_DRAFT_MIN_TWO_CHUNKS.contains(caseType)
+                && distinctChunkIds.size() < 2) {
+            throw new BusinessException(400, QUERY_DRAFT_TYPE_LABELS.get(caseType)
+                    + "至少需要 2 条证据切片，请再多选一条");
+        }
+        // 不可变集合（Set.of）不接受 null 查询键，未指定题型时直接走默认上限
+        int chunkLimit = caseType != null && QUERY_DRAFT_MULTI_CHUNK.contains(caseType) ? 8 : 5;
+        List<KnowledgeDocumentChunk> chunks = resolveDraftChunks(dataset, distinctChunkIds, List.of(), chunkLimit);
         if (chunks.isEmpty()) {
             throw new BusinessException(400, "所选证据切片不存在或不属于该知识库");
         }
         String content = chunks.stream()
                 .map(KnowledgeDocumentChunk::getText)
                 .collect(java.util.stream.Collectors.joining("\n\n"));
-        String draft = caseGenerator.generateQuestionDraft(content, dataset.getKbId(),
-                "query-draft:dataset-" + datasetId);
+        String refId = "query-draft:dataset-" + datasetId + (caseType == null ? "" : ":" + caseType);
+        String draft = caseGenerator.generateQuestionDraft(content, caseType, dataset.getKbId(), refId);
         if (draft == null || draft.isBlank()) {
-            throw new BusinessException(400, "问题生成失败，请稍后重试或手动填写");
+            String emptyMessage = caseType == null ? null : QUERY_DRAFT_EMPTY_MESSAGES.get(caseType);
+            throw new BusinessException(400, emptyMessage != null
+                    ? emptyMessage : "问题生成失败，请稍后重试或手动填写");
         }
-        return EvalQueryDraftVO.builder().query(draft.trim()).build();
+        return EvalQueryDraftVO.builder().query(draft.trim()).caseType(caseType).build();
+    }
+
+    /** 出题题型归一化：仅允许白名单取值，空串与 fact 都视为自动（沿用单点事实规则）。 */
+    private String normalizeQueryDraftCaseType(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String type = normalizeCaseType(raw);
+        return "fact".equals(type) ? null : type;
     }
 
     /** 优先取标注的证据切片；未标注时退化为所关联文档的前若干切片。 */
     private List<KnowledgeDocumentChunk> resolveDraftChunks(EvalDataset dataset,
                                                             List<Long> relevantChunkIds,
-                                                            List<Long> relevantDocumentIds) {
+                                                            List<Long> relevantDocumentIds,
+                                                            int chunkLimit) {
         List<Long> chunkIds = relevantChunkIds == null
                 ? List.of()
                 : relevantChunkIds.stream()
                         .filter(java.util.Objects::nonNull)
                         .distinct()
-                        .limit(5)
+                        .limit(chunkLimit)
                         .toList();
         List<KnowledgeDocumentChunk> chunks = chunkIds.isEmpty()
                 ? List.of()
@@ -892,7 +934,7 @@ public class EvalDatasetService {
             chunks = chunkMapper.selectList(new LambdaQueryWrapper<KnowledgeDocumentChunk>()
                     .in(KnowledgeDocumentChunk::getDocumentId, relevantDocumentIds)
                     .orderByAsc(KnowledgeDocumentChunk::getId)
-                    .last("LIMIT 5"));
+                    .last("LIMIT " + chunkLimit));
         }
         if (chunks.isEmpty()) {
             return List.of();

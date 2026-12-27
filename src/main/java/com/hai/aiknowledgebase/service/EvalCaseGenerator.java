@@ -85,6 +85,8 @@ public class EvalCaseGenerator {
                请用同义改写、上位概念或"是什么/为什么/怎么做"的方式提问
             5. 只输出问题本身一行文本，不要输出答案、解释、编号、引号或 Markdown 标记
             6. 若知识内容不足以出题，输出空字符串
+
+            {{type_rule}}
             """;
 
     private static final String DEFAULT_QUERY_USER_TEMPLATE = """
@@ -92,8 +94,53 @@ public class EvalCaseGenerator {
             {{content}}
             """;
 
+    /** 题型规则占位符：DB 模板可用它控制规则插入位置；模板不含该占位符时规则追加到末尾 */
+    private static final String TYPE_RULE_PLACEHOLDER = "{{type_rule}}";
+
+    /** 流程型题型规则默认值（DB 未配置 eval.query.rule.process 时兜底）。 */
+    private static final String DEFAULT_PROCESS_RULE = """
+            ## 题型要求（流程型）
+            1. 问题必须问"完整流程 / 步骤先后 / 触发条件"，答案需要按顺序复述多个步骤才能满足
+            2. 不得退化为只问单个事实或单个配置项
+            3. 如果知识内容中不存在可排序的步骤序列，输出空字符串
+            """;
+
+    /** 对比型题型规则默认值（DB 未配置 eval.query.rule.comparison 时兜底）。 */
+    private static final String DEFAULT_COMPARISON_RULE = """
+            ## 题型要求（对比型）
+            1. 必须从知识内容中挑出两个不同的对象、方案或场景，就同一维度提问（如区别、取舍、适用场景）
+            2. 问题必须同时点到这两个对象，让人一眼看出是在做比较
+            3. 不得只问其中一方；若内容中不存在可对比的两个对象或维度，输出空字符串
+            """;
+
+    /** 多跳型题型规则默认值（DB 未配置 eval.query.rule.multi-hop 时兜底）。 */
+    private static final String DEFAULT_MULTI_HOP_RULE = """
+            ## 题型要求（多跳型）
+            1. 问题必须需要先定位一处信息，再据此推导另一处信息才能回答，单独任一段内容都不足以回答
+            2. 问题中不要直接点出结论所在的那段内容，避免一步即可命中
+            3. 若知识内容只有一处完整信息，或几段内容彼此独立无从关联，输出空字符串
+            """;
+
+    /** 否定型题型规则默认值（DB 未配置 eval.query.rule.negative-statement 时兜底）。 */
+    private static final String DEFAULT_NEGATIVE_RULE = """
+            ## 题型要求（否定型）
+            1. 必须基于知识内容中明确的不支持、不推荐、不适用、易错等表述提问，使正确答案是否定结论
+            2. 问题可以写成"能否用 X 实现 Y""是否支持 X"这类是非问，不得问成肯定事实
+            3. 若内容中没有明确的否定性表述，输出空字符串
+            """;
+
+    /** 题型 → 默认规则；键与 eval_case.case_type 词表一致，也用于拼 eval.query.rule.* 的 key */
+    private static final Map<String, String> TYPE_RULE_DEFAULTS = Map.of(
+            "process", DEFAULT_PROCESS_RULE,
+            "comparison", DEFAULT_COMPARISON_RULE,
+            "multi-hop", DEFAULT_MULTI_HOP_RULE,
+            "negative-statement", DEFAULT_NEGATIVE_RULE);
+
     /** 出题草稿送入模型的上下文上限（字符），避免超长导致模型忽略证据 */
     private static final int QUERY_DRAFT_MAX_CHARS = 6000;
+
+    /** 流程/对比/多跳需要跨段证据，单段上限不够用，单独放宽 */
+    private static final int QUERY_DRAFT_MULTI_MAX_CHARS = 10000;
 
     /** 自动生成的一条评测 Case：问题 + 标准答案 */
     public record GeneratedCase(String question, String answer) {
@@ -156,21 +203,25 @@ public class EvalCaseGenerator {
      * 依据证据切片反推一条评测问题草稿（供 Case 编辑时一键填入）。
      *
      * <p>与自动生成 Case 的区别：只要问题、不要答案，且在提示词里强制
-     * "不复述原文连续短语"，避免问题里直接出现答案关键词导致检索过于容易。</p>
+     * "不复述原文连续短语"，避免问题里直接出现答案关键词导致检索过于容易。
+     * 题型规则按 {@code caseType} 追加，让用户能直接产出对比 / 多跳 / 否定 / 流程题。</p>
      *
-     * @param content 证据切片拼接后的文本
-     * @param kbId    所属知识库，用于看板按库统计
-     * @param refId   回溯标识
+     * @param content  证据切片拼接后的文本
+     * @param caseType 出题题型；null 或 fact 表示自动（沿用单点事实规则）
+     * @param kbId     所属知识库，用于看板按库统计
+     * @param refId    回溯标识
      * @return 问题草稿；模型不可用、解析失败或内容不足时返回 null
      */
-    public String generateQuestionDraft(String content, Long kbId, String refId) {
+    public String generateQuestionDraft(String content, String caseType, Long kbId, String refId) {
         if (content == null || content.isBlank()) {
             return null;
         }
-        String trimmed = content.length() > QUERY_DRAFT_MAX_CHARS
-                ? content.substring(0, QUERY_DRAFT_MAX_CHARS)
+        String trimmed = content.length() > maxChars(caseType)
+                ? content.substring(0, maxChars(caseType))
                 : content;
-        String systemPrompt = promptValueProvider.getText("eval.query.system", DEFAULT_QUERY_SYSTEM_PROMPT);
+        String systemPrompt = composeSystemPrompt(
+                promptValueProvider.getText("eval.query.system", DEFAULT_QUERY_SYSTEM_PROMPT),
+                typeRule(caseType));
         String prompt = promptValueProvider.getAndRender("eval.query.user", DEFAULT_QUERY_USER_TEMPLATE,
                 Map.of("content", trimmed));
 
@@ -182,19 +233,59 @@ public class EvalCaseGenerator {
             long elapsed = System.currentTimeMillis() - start;
 
             if (response == null || response.aiMessage() == null) {
-                log.warn("反推评测问题失败：模型返回为空");
+                log.warn("反推评测问题失败：模型返回为空, caseType={}", caseType);
                 return null;
             }
             String text = response.aiMessage().text();
             recordUsage(response, systemPrompt + "\n" + prompt, text, elapsed, kbId, refId);
             List<GeneratedCase> parsed = parseCases(text, 1);
             String question = parsed.isEmpty() ? null : parsed.get(0).question();
-            log.info("评测问题草稿生成完成: question={}, 耗时={}ms", question, elapsed);
+            log.info("评测问题草稿生成完成: question={}, caseType={}, 耗时={}ms", question, caseType, elapsed);
             return question;
         } catch (Exception e) {
-            log.warn("反推评测问题失败: {}", e.getMessage());
+            log.warn("反推评测问题失败: caseType={}, error={}", caseType, e.getMessage());
             return null;
         }
+    }
+
+    /**
+     * 读取题型规则文本。
+     *
+     * @return 规则文本；null 表示该题型不追加规则（自动 / 事实型 / 未识别题型）
+     */
+    String typeRule(String caseType) {
+        String fallback = caseType == null ? null : TYPE_RULE_DEFAULTS.get(caseType);
+        if (fallback == null) {
+            return null;
+        }
+        return promptValueProvider.getText("eval.query.rule." + caseType, fallback);
+    }
+
+    /**
+     * 把题型规则注入系统提示词。
+     *
+     * <p>模板含 {@code {{type_rule}}} 时替换到该位置，否则追加到末尾。
+     * 这样数据库里的旧版本模板（没有占位符）也能生效，且不会残留占位符。</p>
+     */
+    static String composeSystemPrompt(String template, String rule) {
+        if (template == null) {
+            return null;
+        }
+        boolean hasPlaceholder = template.contains(TYPE_RULE_PLACEHOLDER);
+        if (rule == null || rule.isBlank()) {
+            return hasPlaceholder ? template.replace(TYPE_RULE_PLACEHOLDER, "").strip() : template;
+        }
+        return hasPlaceholder
+                ? template.replace(TYPE_RULE_PLACEHOLDER, rule.strip()).strip()
+                : template.strip() + "\n\n" + rule.strip();
+    }
+
+    /** 按题型决定送入模型的上下文字符上限：需要跨段证据的题型放宽。 */
+    private static int maxChars(String caseType) {
+        return switch (caseType == null ? "" : caseType) {
+            case "process", "comparison", "multi-hop" -> QUERY_DRAFT_MULTI_MAX_CHARS;
+            default -> QUERY_DRAFT_MAX_CHARS;
+        };
     }
 
     /**

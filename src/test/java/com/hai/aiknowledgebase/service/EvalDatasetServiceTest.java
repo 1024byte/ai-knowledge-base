@@ -3,6 +3,7 @@ package com.hai.aiknowledgebase.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hai.aiknowledgebase.dto.eval.EvalCaseRequest;
+import com.hai.aiknowledgebase.dto.eval.EvalQueryDraftRequest;
 import com.hai.aiknowledgebase.entity.EvalCase;
 import com.hai.aiknowledgebase.entity.EvalDataset;
 import com.hai.aiknowledgebase.entity.KnowledgeDocument;
@@ -192,6 +193,34 @@ class EvalDatasetServiceTest {
         assertThat(root.get(0).get("relevant_sources").get(0).asText()).isNotEqualTo("展示标题");
         assertThat(root.get(0).get("relevant_document_ids").get(0).asLong()).isEqualTo(1L);
         assertThat(root.get(0).get("sort_order").asInt()).isEqualTo(3);
+    }
+
+    @Test
+    void queryDraftRejectsComparisonWithSingleChunk() {
+        EvalQueryDraftRequest request = new EvalQueryDraftRequest();
+        request.setRelevantChunkIds(List.of(100L));
+        request.setCaseType("comparison");
+
+        try (MockedStatic<SecurityUtils> security = mockStatic(SecurityUtils.class)) {
+            security.when(SecurityUtils::getCurrentUserId).thenReturn(7L);
+            assertThatThrownBy(() -> datasetService.generateQueryDraft(10L, request))
+                    .isInstanceOf(BusinessException.class)
+                    .hasMessage("对比型至少需要 2 条证据切片，请再多选一条");
+        }
+    }
+
+    @Test
+    void queryDraftRejectsCaseTypeOutsideWhitelist() {
+        EvalQueryDraftRequest request = new EvalQueryDraftRequest();
+        request.setRelevantChunkIds(List.of(100L, 101L));
+        request.setCaseType("compare");
+
+        try (MockedStatic<SecurityUtils> security = mockStatic(SecurityUtils.class)) {
+            security.when(SecurityUtils::getCurrentUserId).thenReturn(7L);
+            assertThatThrownBy(() -> datasetService.generateQueryDraft(10L, request))
+                    .isInstanceOf(BusinessException.class)
+                    .hasMessageContaining("题型只能是");
+        }
     }
 
     private KnowledgeDocument document(Long id, String fileName) {

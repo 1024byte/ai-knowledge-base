@@ -48,7 +48,14 @@ public class EvalSemanticResultVO {
 
     private String judgeModel;
     private String judgeVersion;
+    /** 旧口径 16 位摘要，仅保留展示 */
     private String promptHash;
+    /** 64 位判官提示词指纹：与基线一致才允许对比 */
+    private String promptFingerprint;
+    /** 指纹口径版本，如 prompt-v2；版本不同即视为不可比 */
+    private String fingerprintVersion;
+    /** 覆写层版本快照：prompt key → 版本号 */
+    private Map<String, String> judgePromptVersions;
     private String ragasVersion;
     private String errorMessage;
 

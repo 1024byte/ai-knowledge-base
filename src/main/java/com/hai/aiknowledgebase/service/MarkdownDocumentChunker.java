@@ -93,6 +93,9 @@ public class MarkdownDocumentChunker {
     /** 硬切时向前回退寻找换行/标点的字符窗口 */
     private static final int HARD_SPLIT_LOOKBACK_CHARS = 120;
 
+    /** 合并切片时接缝重叠的最小字符数，低于此长度视为巧合匹配 */
+    private static final int MIN_SEAM_OVERLAP_CHARS = 16;
+
     // ======================== 配置参数 ========================
 
     /** 每个 Chunk 的最小 token 数，低于此值的 Chunk 会尝试与相邻 Chunk 合并 */
@@ -402,6 +405,35 @@ public class MarkdownDocumentChunker {
             }
         }
         return "";
+    }
+
+    /**
+     * <h3>裁掉两个切片正文之间的接缝重叠</h3>
+     *
+     * <p>合并切片时使用：先按段落匹配（{@link #stripLeadingOverlap}），未命中时
+     * 退化为「上一块结尾 == 当前块开头」的最长字符匹配。重叠由
+     * {@code extractTailByText} 按句子回退产生时可能从段落中间开始，
+     * 只做段落匹配会漏掉。</p>
+     *
+     * @param prevBody 上一块正文（已剥离上下文前缀）
+     * @param currBody 当前块正文（已剥离上下文前缀）
+     * @return 去掉开头重叠后的当前块正文；完全重合时返回空串
+     */
+    public static String stripSeamOverlap(String prevBody, String currBody) {
+        if (prevBody == null || prevBody.isEmpty() || currBody == null || currBody.isEmpty()) {
+            return currBody == null ? "" : currBody;
+        }
+        String stripped = stripLeadingOverlap(prevBody, currBody);
+        if (!stripped.equals(currBody)) {
+            return stripped;
+        }
+        int max = Math.min(prevBody.length(), currBody.length());
+        for (int len = max; len >= MIN_SEAM_OVERLAP_CHARS; len--) {
+            if (prevBody.regionMatches(prevBody.length() - len, currBody, 0, len)) {
+                return currBody.substring(len).stripLeading();
+            }
+        }
+        return currBody;
     }
 
     // ======================== Section 数据结构 ========================
@@ -1131,6 +1163,14 @@ public class MarkdownDocumentChunker {
      * <p>由于切片阶段已使用 {@code effectiveMaxTokens = maxTokens - overlapTokens}，
      * 正常情况下每个 chunk 都留有约 {@code overlapTokens} 的空间，
      * {@code maxAllowedOverlap} 应约等于 overlapTokens。</p>
+     *
+     * <p>重叠只对同一小节内的相邻 Chunk 生效，并受两个重复约束限制：</p>
+     * <ol>
+     *   <li>{@code contextPrefix} 必须完全相同；跨小节（如「题目描述」→「解答思路」）
+     *       拼进来的内容是另一节的正文，属于纯重复而非边界信息</li>
+     *   <li>重叠最多占上一块正文的一半；上一块正文本身不超过预算时直接跳过，
+     *       否则会把上一块整块复制到当前块开头</li>
+     * </ol>
      */
     private List<Chunk> applyOverlap(List<Chunk> chunks) {
         if (chunks.size() <= 1 || overlapTokens <= 0) return chunks;
@@ -1141,6 +1181,14 @@ public class MarkdownDocumentChunker {
         for (int i = 1; i < chunks.size(); i++) {
             Chunk prev = chunks.get(i - 1);
             Chunk curr = chunks.get(i);
+
+            // 跨小节不重叠：前缀不同说明两块来自不同标题，拼接只会造成内容重复
+            if (!Objects.equals(prev.contextPrefix(), curr.contextPrefix())) {
+                log.debug("[overlap] chunk#{} 与上一块不在同一小节 ('{}' vs '{}')，跳过重叠",
+                        i, prev.contextPrefix(), curr.contextPrefix());
+                result.add(curr);
+                continue;
+            }
 
             int desiredOverlap = overlapTokens;
             int maxAllowedOverlap = maxTokens - curr.tokenCount;
@@ -1158,7 +1206,26 @@ public class MarkdownDocumentChunker {
             }
 
             String prevBody = prev.body();
-            String overlapText = extractTailByText(prevBody, actualTarget);
+            int prevBodyTokens = tokenEstimator.estimateTokenCountInText(prevBody);
+
+            // 上一块正文不超过重叠预算：复制它等于整块重复，直接跳过
+            if (prevBodyTokens <= actualTarget) {
+                log.debug("[overlap] chunk#{} 上一块正文仅 {} tokens（预算 {}），" +
+                        "整块复制会完全重复，跳过重叠", i, prevBodyTokens, actualTarget);
+                result.add(curr);
+                continue;
+            }
+
+            // 重叠最多占上一块正文的一半，避免大面积重复
+            int cappedTarget = Math.min(actualTarget, prevBodyTokens / 2);
+            if (cappedTarget < MIN_MEANINGFUL_OVERLAP) {
+                log.debug("[overlap] chunk#{} 上一块正文 {} tokens 可重叠上限仅 {} tokens，" +
+                        "低于有意义阈值，跳过重叠", i, prevBodyTokens, cappedTarget);
+                result.add(curr);
+                continue;
+            }
+
+            String overlapText = extractTailByText(prevBody, cappedTarget);
 
             // 当前片正文已以某标题行开头，而重叠文本又包含同一标题行时，
             // 截掉重叠中该标题行起的内容，避免同一片内标题重复出现
@@ -1171,9 +1238,9 @@ public class MarkdownDocumentChunker {
                 }
             }
 
-            if (overlapText.isEmpty() && actualTarget >= MIN_MEANINGFUL_OVERLAP) {
+            if (overlapText.isEmpty() && cappedTarget >= MIN_MEANINGFUL_OVERLAP) {
                 log.warn("[overlap] chunk#{} 期望重叠={} tokens，但提取结果为空。" +
-                        "prevBody 尾部可能全为空白或段落分隔符", i, actualTarget);
+                        "prevBody 尾部可能全为空白或段落分隔符", i, cappedTarget);
             }
 
             if (!overlapText.isEmpty()) {
@@ -1183,7 +1250,7 @@ public class MarkdownDocumentChunker {
                 String newText = wrapWithContext(newBody, curr.contextPrefix);
                 int newTokens = tokenEstimator.estimateTokenCountInText(newText);
                 log.debug("[overlap] chunk#{} 期望={}, 实际增加={} tokens",
-                        i, actualTarget, newTokens - curr.tokenCount);
+                        i, cappedTarget, newTokens - curr.tokenCount);
                 result.add(new Chunk(newText, newTokens, curr.contextPrefix,
                         curr.metadata(), curr.hardSplit()));
             } else {

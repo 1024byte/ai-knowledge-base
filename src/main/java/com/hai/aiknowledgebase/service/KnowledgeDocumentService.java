@@ -1554,16 +1554,20 @@ public class KnowledgeDocumentService {
             LambdaQueryWrapper<KnowledgeDocumentChunk> chunkDeleteWrapper = new LambdaQueryWrapper<>();
             chunkDeleteWrapper.eq(KnowledgeDocumentChunk::getDocumentId, documentId);
             knowledgeDocumentChunkMapper.delete(chunkDeleteWrapper);
-            doc.setChunkCount(0);
-            doc.setTokenCount(0);
-            // 重新解析后旧切片已失效，向量化状态重置为「待向量化」，避免残留「全部失败」等旧状态
-            doc.setIsVectorized(VectorStatus.DOC_PENDING);
 
             // ===== 5. 更新数据库 —— 解析成功 =====
-            doc.setParsedTextUrl(mdFilePath.toString());
-            doc.setStatus(2);
-            doc.setErrorMessage(null);
-            knowledgeDocumentMapper.updateById(doc);
+            // 注意：updateById 默认跳过 null 字段，setErrorMessage(null) 不会真正清空该列，
+            // 导致上次失败的错误信息残留在库里、前端一直误报"解析失败"，因此这里用 UpdateWrapper 显式置空
+            LambdaUpdateWrapper<KnowledgeDocument> successUpdate = new LambdaUpdateWrapper<>();
+            successUpdate.eq(KnowledgeDocument::getId, documentId)
+                    .set(KnowledgeDocument::getParsedTextUrl, mdFilePath.toString())
+                    .set(KnowledgeDocument::getStatus, 2)
+                    .set(KnowledgeDocument::getErrorMessage, null)
+                    .set(KnowledgeDocument::getChunkCount, 0)
+                    .set(KnowledgeDocument::getTokenCount, 0)
+                    .set(KnowledgeDocument::getIsVectorized, VectorStatus.DOC_PENDING)
+                    .set(KnowledgeDocument::getUpdatedAt, LocalDateTime.now());
+            knowledgeDocumentMapper.update(null, successUpdate);
 
             log.info("文档解析完成: id={}, parsedTextUrl={}", documentId, mdFilePath);
 
@@ -2031,16 +2035,36 @@ public class KnowledgeDocumentService {
             chunks.add(c);
         }
 
-        // 首片段吸收全部文本
+        // 首片段吸收全部文本：保留首片段的上下文头，后续片段剥离自己的上下文头，
+        // 并裁掉与上一块接缝处的重叠内容，避免合并后一个切片里出现多个 **上下文** 标记和重复正文
         KnowledgeDocumentChunk first = chunks.get(0);
-        StringBuilder merged = new StringBuilder();
-        for (KnowledgeDocumentChunk c : chunks) {
-            if (c.getText() != null && !c.getText().isBlank()) {
-                if (merged.length() > 0) {
-                    merged.append("\n\n");
-                }
-                merged.append(c.getText());
+        String firstText = first.getText() == null ? "" : first.getText();
+        StringBuilder merged = new StringBuilder(firstText.stripTrailing());
+        String prevBody = MarkdownDocumentChunker.stripContextPrefix(firstText);
+        if (prevBody.isBlank()) {
+            prevBody = null;
+        }
+        for (int i = 1; i < chunks.size(); i++) {
+            String text = chunks.get(i).getText();
+            if (text == null || text.isBlank()) {
+                continue;
             }
+            String body = MarkdownDocumentChunker.stripContextPrefix(text);
+            if (prevBody == null) {
+                // 首片段为空时由当前块顶上，保留其上下文头
+                merged.append(merged.length() > 0 ? "\n\n" : "").append(text.strip());
+                prevBody = body;
+                continue;
+            }
+            String appended = MarkdownDocumentChunker.stripSeamOverlap(prevBody, body);
+            prevBody = body;
+            if (appended.isBlank()) {
+                continue;
+            }
+            if (merged.length() > 0) {
+                merged.append("\n\n");
+            }
+            merged.append(appended);
         }
         String mergedText = merged.toString();
         first.setText(mergedText);

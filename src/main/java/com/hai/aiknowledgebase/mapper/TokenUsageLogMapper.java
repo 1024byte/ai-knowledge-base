@@ -54,22 +54,42 @@ public interface TokenUsageLogMapper extends BaseMapper<TokenUsageLog> {
                                           @Param("end") LocalDateTime end,
                                           @Param("kbId") Long kbId);
 
-    /** 按供应商聚合。 */
+    /** 按模型聚合；同一模型可能由不同接入方式提供，取任一 provider 仅用于标注来源。 */
     @Select("""
         <script>
-        SELECT COALESCE(provider, 'UNKNOWN')                              AS provider,
+        SELECT COALESCE(model_name, 'UNKNOWN')                            AS model_name,
+               COALESCE(MIN(provider), 'UNKNOWN')                         AS provider,
                COUNT(*)                                                   AS calls,
                COALESCE(SUM(total_tokens), 0)                             AS total_tokens
         FROM token_usage_log
         WHERE create_time &gt;= #{start} AND create_time &lt; #{end}
         <if test="kbId != null"> AND kb_id = #{kbId} </if>
-        GROUP BY COALESCE(provider, 'UNKNOWN')
+        GROUP BY COALESCE(model_name, 'UNKNOWN')
         ORDER BY total_tokens DESC
         </script>
         """)
-    List<Map<String, Object>> selectByProvider(@Param("start") LocalDateTime start,
-                                               @Param("end") LocalDateTime end,
-                                               @Param("kbId") Long kbId);
+    List<Map<String, Object>> selectByModel(@Param("start") LocalDateTime start,
+                                            @Param("end") LocalDateTime end,
+                                            @Param("kbId") Long kbId);
+
+    /** 未回传 usage 的调用按「模型 + 接入方式」聚合，供看板排查估算来源。 */
+    @Select("""
+        <script>
+        SELECT COALESCE(model_name, 'UNKNOWN')                            AS model_name,
+               COALESCE(provider, 'UNKNOWN')                              AS provider,
+               COUNT(*)                                                   AS calls,
+               COALESCE(SUM(total_tokens), 0)                             AS total_tokens
+        FROM token_usage_log
+        WHERE create_time &gt;= #{start} AND create_time &lt; #{end}
+          AND is_estimated = TRUE
+        <if test="kbId != null"> AND kb_id = #{kbId} </if>
+        GROUP BY COALESCE(model_name, 'UNKNOWN'), COALESCE(provider, 'UNKNOWN')
+        ORDER BY calls DESC
+        </script>
+        """)
+    List<Map<String, Object>> selectEstimatedByModel(@Param("start") LocalDateTime start,
+                                                     @Param("end") LocalDateTime end,
+                                                     @Param("kbId") Long kbId);
 
     /** 按天聚合趋势。 */
     @Select("""

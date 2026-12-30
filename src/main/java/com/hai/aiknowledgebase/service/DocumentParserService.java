@@ -283,6 +283,10 @@ public class DocumentParserService {
 
         // ===== 步骤2：启动子进程 =====
         ProcessBuilder pb = new ProcessBuilder(command);
+        // 强制子进程按 UTF-8 输出：Windows 下 Python 管道默认使用 GBK（cp936），
+        // 与下面按 UTF-8 读取的 InputStreamReader 不匹配会导致中文全部乱码
+        pb.environment().put("PYTHONIOENCODING", "utf-8");
+        pb.environment().put("PYTHONUTF8", "1");
         pb.redirectErrorStream(true);
         Process process = pb.start();
 
@@ -337,22 +341,27 @@ public class DocumentParserService {
             // 内层 JSON 可能包含数百 MB 的 Markdown 内容，
             // 使用 JsonParser 逐 token 读取，只提取 md_content 字段，跳过其余节点
             String mdContent = null;
-            JsonParser parser = objectMapper.getFactory().createParser(innerJsonString);
-            JsonToken token;
-            while ((token = parser.nextToken()) != null) {
-                if (token == JsonToken.FIELD_NAME && "md_content".equals(parser.currentName())) {
-                    parser.nextToken();
-                    mdContent = parser.getValueAsString();
-                    break;
+            if (!innerJsonString.stripLeading().startsWith("{")) {
+                // content 直接是纯文本（脚本未返回嵌套 JSON），无需再解析
+                mdContent = innerJsonString;
+            } else {
+                JsonParser parser = objectMapper.getFactory().createParser(innerJsonString);
+                JsonToken token;
+                while ((token = parser.nextToken()) != null) {
+                    if (token == JsonToken.FIELD_NAME && "md_content".equals(parser.currentName())) {
+                        parser.nextToken();
+                        mdContent = parser.getValueAsString();
+                        break;
+                    }
                 }
-            }
-            parser.close();
+                parser.close();
 
-            if (mdContent == null) {
-                // md_content 不存在，尝试以树模型回退解析（此时内容应较小）
-                JsonNode innerRoot = objectMapper.readTree(innerJsonString);
-                JsonNode resultsNode = innerRoot.path("results");
-                return resultsNode.asText();
+                if (mdContent == null) {
+                    // md_content 不存在，尝试以树模型回退解析（此时内容应较小）
+                    JsonNode innerRoot = objectMapper.readTree(innerJsonString);
+                    JsonNode resultsNode = innerRoot.path("results");
+                    return resultsNode.asText();
+                }
             }
 
             // ===== 步骤8：后处理清洗（使用预编译正则，避免每次调用重复编译） =====

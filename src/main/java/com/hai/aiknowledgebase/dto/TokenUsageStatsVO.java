@@ -22,7 +22,9 @@ public class TokenUsageStatsVO {
 
     private Summary summary;
     private List<BizRow> byBiz;
-    private List<ProviderRow> byProvider;
+    private List<ModelRow> byModel;
+    /** 估算记录明细（未拿到模型真实 usage 的调用，按模型 + 接入方式聚合） */
+    private List<ModelRow> estimatedByModel;
     private List<DailyRow> daily;
 
     @Data
@@ -51,7 +53,10 @@ public class TokenUsageStatsVO {
 
     @Data
     @Builder
-    public static class ProviderRow {
+    public static class ModelRow {
+        /** 模型名（如 qwen-plus / gpt-4o-mini），历史数据缺失时为 UNKNOWN */
+        private String modelName;
+        /** 该模型对应的接入方式（DASHSCOPE / OPENAI_COMPAT / OLLAMA ...），仅作来源标注 */
         private String provider;
         private long calls;
         private long totalTokens;

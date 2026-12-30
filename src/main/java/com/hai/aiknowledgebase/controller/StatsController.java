@@ -15,7 +15,7 @@ import org.springframework.web.bind.annotation.RestController;
  *
  * <table>
  *   <tr><th>方法</th><th>路径</th><th>说明</th></tr>
- *   <tr><td>GET</td><td>/api/stats/token-usage?days=7&amp;kbId=</td><td>Token 消耗统计（汇总 / 按业务 / 按供应商 / 按天）</td></tr>
+ *   <tr><td>GET</td><td>/api/stats/token-usage?days=7&amp;kbId=</td><td>Token 消耗统计（汇总 / 按业务 / 按模型 / 按天）</td></tr>
  * </table>
  */
 @Slf4j

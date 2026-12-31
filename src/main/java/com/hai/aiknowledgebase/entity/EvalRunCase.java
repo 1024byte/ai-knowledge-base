@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import com.hai.aiknowledgebase.dto.RecallTestResponse;
+import com.hai.aiknowledgebase.dto.eval.EvalAnswerSource;
 import com.hai.aiknowledgebase.mapper.handler.JsonbHandlers;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -88,6 +89,10 @@ public class EvalRunCase {
 
     /** 生成层评测：模型基于检索上下文生成的答案 */
     private String generatedAnswer;
+
+    /** 模型答案的引用映射：[n] → 送入提示词的子切片，用于核对引用准确性 */
+    @TableField(value = "answer_sources", typeHandler = JsonbHandlers.AnswerSourceList.class)
+    private List<EvalAnswerSource> answerSources;
 
     /** 是否触发系统级拒答（检索证据不足） */
     private Boolean refused;

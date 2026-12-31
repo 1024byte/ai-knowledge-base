@@ -1,5 +1,6 @@
 package com.hai.aiknowledgebase.service;
 
+import com.hai.aiknowledgebase.dto.eval.EvalAnswerSource;
 import com.hai.aiknowledgebase.entity.TokenUsageLog;
 import com.hai.aiknowledgebase.model.ChatModelProvider;
 import com.hai.aiknowledgebase.model.ModelBizType;
@@ -102,9 +103,9 @@ public class EvalAnswerGenerator {
      * @param segments 检索命中的原始子切片（按相关性降序）
      * @param kbId     所属知识库 ID，用于 token 流水按知识库下钻
      * @param refId    回溯标识，写入 token 流水的 ref_id
-     * @return 模型生成的答案；失败时返回 null
+     * @return 模型答案与 [n] 编号映射；失败时抛出异常由调用方标记 Case 失败
      */
-    public String generateAnswer(String query, List<TextSegment> segments, Long kbId, String refId) {
+    public GeneratedAnswer generateAnswer(String query, List<TextSegment> segments, Long kbId, String refId) {
         if (query == null || query.isBlank() || segments == null || segments.isEmpty()) {
             return null;
         }
@@ -115,12 +116,12 @@ public class EvalAnswerGenerator {
             // 2. 构建上下文（token 预算与条数上限从参数管理读取）
             int contextBudget = paramValueProvider.getInt("chat.maxContextTokens", 6000);
             int maxChunks = paramValueProvider.getInt("chat.maxContextChunks", 8);
-            String context = buildContextWithinBudget(units, contextBudget, maxChunks);
+            ContextResult contextResult = buildContextWithinBudget(units, contextBudget, maxChunks);
 
             // 3. 构建消息并调用 LLM
             String systemPrompt = promptValueProvider.getText("rag.system", DEFAULT_SYSTEM_PROMPT);
             String userPrompt = promptValueProvider.getAndRender("rag.user", DEFAULT_USER_PROMPT_TEMPLATE,
-                    Map.of("context", context, "question", query));
+                    Map.of("context", contextResult.context(), "question", query));
 
             List<ChatMessage> messages = new ArrayList<>();
             messages.add(SystemMessage.from(systemPrompt));
@@ -134,13 +135,55 @@ public class EvalAnswerGenerator {
 
             recordUsage(response, systemPrompt + "\n" + userPrompt, answer, elapsed, kbId, refId,
                     ModelBizType.CHAT);
-            log.info("评测答案生成完成: query={}, segments={}, answerLength={}, 耗时={}ms",
-                    query, segments.size(), answer == null ? 0 : answer.length(), elapsed);
-            return answer;
+            log.info("评测答案生成完成: query={}, segments={}, contextSegments={}, answerLength={}, 耗时={}ms",
+                    query, segments.size(), contextResult.usedUnits().size(),
+                    answer == null ? 0 : answer.length(), elapsed);
+            return new GeneratedAnswer(answer, buildSources(contextResult.usedUnits()));
         } catch (Exception e) {
             // 不吞异常：模型未配置 / 调用失败都必须让评测运行看到失败原因，而不是静默产出空答案
             log.warn("评测答案生成失败: query={}", query, e);
             throw new IllegalStateException("评测答案生成失败: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 复原答案里 [n] 与子切片的对应关系。
+     *
+     * <p>编号规则与 {@link #buildContextWithinBudget} 完全一致：按实际进入上下文的单元顺序，
+     * 每个单元按其子切片数量占用连续编号。父块合并单元的首个子切片继承父块元数据，
+     * 因此编号仍落在原始子切片上，与生产问答的引用口径一致。</p>
+     */
+    private List<EvalAnswerSource> buildSources(List<PromptUnit> usedUnits) {
+        List<EvalAnswerSource> sources = new ArrayList<>();
+        int index = 1;
+        for (PromptUnit unit : usedUnits) {
+            for (TextSegment segment : unit.children()) {
+                sources.add(EvalAnswerSource.builder()
+                        .index(index++)
+                        .chunkId(readLong(segment, "chunk_id"))
+                        .documentId(readLong(segment, "document_id"))
+                        .source(segment.metadata().getString("source"))
+                        .build());
+            }
+        }
+        return sources;
+    }
+
+    /** 从 metadata 读取 Long 值，兼容 Long / String 两种存储形式，缺失返回 null */
+    private Long readLong(TextSegment segment, String key) {
+        Object value = segment == null || segment.metadata() == null
+                ? null
+                : segment.metadata().toMap().get(key);
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof Number number) {
+            return number.longValue();
+        }
+        try {
+            return Long.parseLong(value.toString().trim());
+        } catch (NumberFormatException e) {
+            return null;
         }
     }
 
@@ -272,12 +315,15 @@ public class EvalAnswerGenerator {
 
     /**
      * 构建 Prompt 上下文：与生产链路保持一致的三明治重排、编号头、token 预算截断。
+     *
+     * @return 上下文文本与真实进入上下文的单元（顺序即引用编号顺序）
      */
-    private String buildContextWithinBudget(List<PromptUnit> units, int maxTokens, int maxChunks) {
+    private ContextResult buildContextWithinBudget(List<PromptUnit> units, int maxTokens, int maxChunks) {
         if (units == null || units.isEmpty()) {
-            return "";
+            return new ContextResult("", List.of());
         }
         StringBuilder contextBuilder = new StringBuilder();
+        List<PromptUnit> usedUnits = new ArrayList<>();
         int usedTokens = 0;
         int nextIndex = 1;
         String separator = "\n\n";
@@ -304,12 +350,13 @@ public class EvalAnswerGenerator {
                 }
                 contextBuilder.append(candidate);
                 usedTokens += candidateTokens + separatorTokens;
+                usedUnits.add(unit);
                 nextIndex += childCount;
             } else {
                 break;
             }
         }
-        return contextBuilder.toString();
+        return new ContextResult(contextBuilder.toString(), usedUnits);
     }
 
     private List<PromptUnit> sandwichOrder(List<PromptUnit> units) {
@@ -350,5 +397,18 @@ public class EvalAnswerGenerator {
         }
         int other = text.length() - chinese;
         return (int) Math.ceil(chinese / 1.5 + other / 4.0);
+    }
+
+    /**
+     * 答案生成结果。
+     *
+     * @param text    模型答案正文（含 [n] 引用编号）
+     * @param sources [n] → 子切片的映射，随答案一起落库供核对引用
+     */
+    public record GeneratedAnswer(String text, List<EvalAnswerSource> sources) {
+    }
+
+    /** 上下文构建结果：文本 + 实际进入上下文的单元（顺序即引用编号顺序）。 */
+    private record ContextResult(String context, List<PromptUnit> usedUnits) {
     }
 }

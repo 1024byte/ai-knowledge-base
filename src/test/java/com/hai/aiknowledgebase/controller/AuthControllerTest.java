@@ -184,6 +184,38 @@ class AuthControllerTest {
     }
 
     @Test
+    @DisplayName("账号被停用时返回 403 与明确提示，而不是 500")
+    void shouldReturn403WhenAccountDisabled() {
+        LoginRequest request = new LoginRequest();
+        request.setUsername("admin");
+        request.setPassword("admin123");
+
+        when(authenticationManager.authenticate(any(UsernamePasswordAuthenticationToken.class)))
+                .thenThrow(new org.springframework.security.authentication.DisabledException("用户已失效"));
+
+        assertThatThrownBy(() -> authController.login(request, httpRequest))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("账号已停用")
+                .extracting("code").isEqualTo(403);
+    }
+
+    @Test
+    @DisplayName("密码错误时返回 401 而不是服务器内部错误")
+    void shouldReturn401WhenBadCredentials() {
+        LoginRequest request = new LoginRequest();
+        request.setUsername("admin");
+        request.setPassword("wrong-password");
+
+        when(authenticationManager.authenticate(any(UsernamePasswordAuthenticationToken.class)))
+                .thenThrow(new org.springframework.security.authentication.BadCredentialsException("Bad credentials"));
+
+        assertThatThrownBy(() -> authController.login(request, httpRequest))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("用户名或密码错误")
+                .extracting("code").isEqualTo(401);
+    }
+
+    @Test
     @DisplayName("使用客户端传入的 deviceId")
     void shouldUseClientProvidedDeviceId() {
         LoginRequest request = new LoginRequest();

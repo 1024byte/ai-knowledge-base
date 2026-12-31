@@ -9,12 +9,10 @@ import com.hai.aiknowledgebase.dto.eval.EvalMetricsSummary;
 import com.hai.aiknowledgebase.entity.EvalBaseline;
 import com.hai.aiknowledgebase.entity.EvalDataset;
 import com.hai.aiknowledgebase.entity.EvalRun;
-import com.hai.aiknowledgebase.entity.User;
 import com.hai.aiknowledgebase.exception.BusinessException;
 import com.hai.aiknowledgebase.mapper.EvalBaselineMapper;
 import com.hai.aiknowledgebase.mapper.EvalDatasetMapper;
 import com.hai.aiknowledgebase.mapper.EvalRunMapper;
-import com.hai.aiknowledgebase.mapper.UserMapper;
 import com.hai.aiknowledgebase.security.SecurityUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -44,7 +42,6 @@ public class EvalBaselineService {
     private final EvalBaselineMapper baselineMapper;
     private final EvalRunMapper runMapper;
     private final EvalDatasetMapper datasetMapper;
-    private final UserMapper userMapper;
     private final KbPermissionService kbPermissionService;
 
     /** 手动将一次成功运行设为基线。 */
@@ -199,7 +196,7 @@ public class EvalBaselineService {
             throw new BusinessException(400, "仅已归档基线可删除，请先归档");
         }
         Long userId = SecurityUtils.getCurrentUserId();
-        if (!Objects.equals(baseline.getCreatedBy(), userId) && !isGlobalAdmin(userId)) {
+        if (!Objects.equals(baseline.getCreatedBy(), userId) && !kbPermissionService.isGlobalAdmin(userId)) {
             throw new BusinessException(403, "仅基线创建人或管理员可删除");
         }
         baselineMapper.deleteById(baselineId);
@@ -281,11 +278,6 @@ public class EvalBaselineService {
     private void checkManagePermission(EvalBaseline baseline) {
         kbPermissionService.checkPermission(SecurityUtils.getCurrentUserId(),
                 requireDataset(baseline.getDatasetId()).getKbId(), Role.EDITOR);
-    }
-
-    private boolean isGlobalAdmin(Long userId) {
-        User user = userId == null ? null : userMapper.selectById(userId);
-        return user != null && "ADMIN".equals(user.getRole());
     }
 
     private String datasetName(Long datasetId) {

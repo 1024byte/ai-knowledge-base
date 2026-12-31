@@ -2,6 +2,7 @@ package com.hai.aiknowledgebase.retrieve;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.hai.aiknowledgebase.service.ParamValueProvider;
 import dev.langchain4j.data.embedding.Embedding;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.model.embedding.EmbeddingModel;
@@ -43,6 +44,9 @@ public class VectorRetriever {
 
     /** 片段索引管理器，提供禁用/未完成向量化片段集合用于过滤 */
     private final ChunkIndexManager chunkIndexManager;
+
+    /** 参数读取器：查询侧指令前缀可热更 */
+    private final ParamValueProvider paramValueProvider;
 
     /** 查询向量短 TTL 缓存：多子查询/重复提问时避免重复调用 embedding 模型 */
     private final Cache<String, Embedding> embeddingCache = Caffeine.newBuilder()
@@ -119,7 +123,9 @@ public class VectorRetriever {
 
         try {
             // 2. 嵌入（短 TTL 缓存，避免多子查询重复调用模型）
-            Embedding queryEmbedding = embeddingCache.get(query,
+            // 查询侧按 BGE 检索用法拼接指令前缀；缓存 key 用拼接后的文本，参数热更后不会命中旧向量
+            String queryText = QueryInstruction.apply(paramValueProvider, query);
+            Embedding queryEmbedding = embeddingCache.get(queryText,
                     q -> embeddingModel.embed(q).content());
 
             // 3. 构建请求：多取一部分（3 倍 topK），以补偿后续禁用片段过滤造成的数量缩减

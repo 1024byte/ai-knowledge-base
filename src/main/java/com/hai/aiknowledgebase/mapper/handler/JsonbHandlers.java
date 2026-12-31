@@ -2,6 +2,7 @@ package com.hai.aiknowledgebase.mapper.handler;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.hai.aiknowledgebase.dto.RecallTestResponse;
+import com.hai.aiknowledgebase.dto.eval.EvalAnswerSource;
 import com.hai.aiknowledgebase.dto.eval.EvalMetricsSummary;
 import com.hai.aiknowledgebase.dto.eval.EvalRunConfig;
 import com.hai.aiknowledgebase.dto.eval.EvalSkippedChunk;
@@ -92,6 +93,14 @@ public final class JsonbHandlers {
     /** List&lt;EvalSkippedChunk&gt;：生成任务中跳过片段的明细 */
     public static class SkippedChunkList extends JsonbTypeHandler<List<EvalSkippedChunk>> {
         public SkippedChunkList() {
+            super(new TypeReference<>() {
+            });
+        }
+    }
+
+    /** List&lt;EvalAnswerSource&gt;：模型答案引用编号 → 子切片的映射 */
+    public static class AnswerSourceList extends JsonbTypeHandler<List<EvalAnswerSource>> {
+        public AnswerSourceList() {
             super(new TypeReference<>() {
             });
         }

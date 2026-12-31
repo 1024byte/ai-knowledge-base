@@ -1,6 +1,5 @@
 package com.hai.aiknowledgebase.controller;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.hai.aiknowledgebase.common.Result;
 import com.hai.aiknowledgebase.dto.*;
 import com.hai.aiknowledgebase.entity.RefreshToken;
@@ -10,14 +9,18 @@ import com.hai.aiknowledgebase.mapper.UserMapper;
 import com.hai.aiknowledgebase.security.CustomUserDetails;
 import com.hai.aiknowledgebase.security.JwtTokenUtil;
 import com.hai.aiknowledgebase.service.RefreshTokenService;
+import com.hai.aiknowledgebase.service.UserAccountService;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.BadCredentialsException;
+import org.springframework.security.authentication.DisabledException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.UUID;
@@ -31,8 +34,8 @@ public class AuthController {
     private final AuthenticationManager authenticationManager;
     private final JwtTokenUtil jwtTokenUtil;
     private final UserMapper userMapper;
-    private final PasswordEncoder passwordEncoder;
     private final RefreshTokenService refreshTokenService;
+    private final UserAccountService userAccountService;
 
     @PostMapping("/login")
     public Result<LoginResponse> login(@RequestBody LoginRequest request,
@@ -51,19 +54,33 @@ public class AuthController {
 
         log.info("用户登录: username={}, deviceId={}", request.getUsername(), deviceId);
 
-        Authentication authentication = authenticationManager.authenticate(
-                new UsernamePasswordAuthenticationToken(request.getUsername(), request.getPassword())
-        );
+        Authentication authentication;
+        try {
+            authentication = authenticationManager.authenticate(
+                    new UsernamePasswordAuthenticationToken(request.getUsername(), request.getPassword())
+            );
+        } catch (DisabledException e) {
+            log.warn("登录失败: 账号已停用, username={}", request.getUsername());
+            throw new BusinessException(403, "账号已停用，请联系系统管理员");
+        } catch (BadCredentialsException e) {
+            log.warn("登录失败: 用户名或密码错误, username={}", request.getUsername());
+            throw new BusinessException(401, "用户名或密码错误");
+        } catch (AuthenticationException e) {
+            log.warn("登录失败: username={}, reason={}", request.getUsername(), e.getMessage());
+            throw new BusinessException(401, "登录失败，请稍后重试");
+        }
 
         CustomUserDetails userDetails = (CustomUserDetails) authentication.getPrincipal();
         User user = userDetails.getUser();
 
+        // 版本单调递增，避免登出/改密后重新登录让旧 access token 重新生效
+        int tokenVersion = refreshTokenService.nextVersion(user.getId(), deviceId);
         String accessToken = jwtTokenUtil.generateAccessToken(
-                user.getId(), user.getUsername(), user.getRole(), deviceId, 0);
+                user.getId(), user.getUsername(), user.getRole(), deviceId, tokenVersion);
         String refreshToken = jwtTokenUtil.generateRefreshToken(
-                user.getId(), user.getUsername(), deviceId, 0);
+                user.getId(), user.getUsername(), deviceId, tokenVersion);
 
-        refreshTokenService.saveOrUpdate(user.getId(), deviceId, refreshToken, 0,
+        refreshTokenService.saveOrUpdate(user.getId(), deviceId, refreshToken, tokenVersion,
                 deviceName, loginIp);
 
         log.info("用户登录成功: userId={}, username={}, deviceId={}",
@@ -143,6 +160,21 @@ public class AuthController {
                 .build());
     }
 
+    /**
+     * <h3>修改自己的密码</h3>
+     *
+     * <p>校验原密码后更新，并撤销该账号所有设备的登录态，需要重新登录。</p>
+     */
+    @PutMapping("/password")
+    public Result<Void> changePassword(@Valid @RequestBody ChangePasswordRequest request) {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        Long userId = authentication == null || !authentication.isAuthenticated()
+                ? null : (Long) authentication.getPrincipal();
+        log.info("修改密码请求: userId={}", userId);
+        userAccountService.changeOwnPassword(userId, request);
+        return Result.success();
+    }
+
     @PostMapping("/logout")
     public Result<Void> logout(HttpServletRequest request) {
         String token = getTokenFromRequest(request);
@@ -156,25 +188,6 @@ public class AuthController {
 
         SecurityContextHolder.clearContext();
         return Result.success();
-    }
-
-    @GetMapping("/debug/encode-password")
-    public Result<String> encodePassword(@RequestParam String raw) {
-        return Result.success(passwordEncoder.encode(raw));
-    }
-
-    @GetMapping("/debug/fix-password")
-    public Result<String> fixPassword(@RequestParam String username, @RequestParam String raw) {
-        User user = userMapper.selectOne(
-                new LambdaQueryWrapper<User>().eq(User::getUsername, username)
-        );
-        if (user == null) {
-            throw new BusinessException(404, "用户不存在");
-        }
-        String newHash = passwordEncoder.encode(raw);
-        user.setPassword(newHash);
-        userMapper.updateById(user);
-        return Result.success("密码已更新为 " + raw + " 的BCrypt哈希: " + newHash);
     }
 
     private String getTokenFromRequest(HttpServletRequest request) {

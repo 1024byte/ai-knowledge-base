@@ -23,6 +23,7 @@ import java.util.Map;
 public class JwtAuthFilter extends OncePerRequestFilter {
 
     private final JwtTokenUtil jwtTokenUtil;
+    private final AuthSessionService authSessionService;
 
     @Override
     protected void doFilterInternal(HttpServletRequest request,
@@ -37,6 +38,13 @@ public class JwtAuthFilter extends OncePerRequestFilter {
                 String role = jwtTokenUtil.getRole(token);
                 String deviceId = jwtTokenUtil.getDeviceId(token);
                 int ver = jwtTokenUtil.getVersion(token);
+
+                // 账号停用、改密、登出后旧 token 需要在秒级失效，不能只依赖有效期
+                if (!authSessionService.isSessionActive(userId, deviceId, ver)) {
+                    log.debug("会话已失效: userId={}, deviceId={}", userId, deviceId);
+                    filterChain.doFilter(request, response);
+                    return;
+                }
 
                 var authority = new SimpleGrantedAuthority("ROLE_" + (role != null ? role : "USER"));
 

@@ -1,5 +1,6 @@
 package com.hai.aiknowledgebase.controller;
 
+import com.hai.aiknowledgebase.annotation.RequireGlobalAdmin;
 import com.hai.aiknowledgebase.common.Result;
 import com.hai.aiknowledgebase.dto.ModelConfigRequest;
 import com.hai.aiknowledgebase.dto.ModelConfigVO;
@@ -73,6 +74,7 @@ public class ModelConfigController {
         return Result.success(result);
     }
 
+    @RequireGlobalAdmin
     @PostMapping
     public Result<Long> create(@RequestBody ModelConfigRequest request) {
         ModelConfig config = new ModelConfig();
@@ -86,6 +88,7 @@ public class ModelConfigController {
         return Result.success(id);
     }
 
+    @RequireGlobalAdmin
     @PutMapping("/{id}")
     public Result<Void> update(@PathVariable Long id, @RequestBody ModelConfigRequest request) {
         ModelConfig config = new ModelConfig();
@@ -95,12 +98,14 @@ public class ModelConfigController {
         return Result.success();
     }
 
+    @RequireGlobalAdmin
     @DeleteMapping("/{id}")
     public Result<Void> delete(@PathVariable Long id) {
         modelConfigService.delete(id);
         return Result.success();
     }
 
+    @RequireGlobalAdmin
     @PostMapping("/{id}/activate")
     public Result<Void> activate(@PathVariable Long id) {
         modelConfigService.activate(id);
@@ -112,6 +117,7 @@ public class ModelConfigController {
         return Result.success(connectivityTester.test(id));
     }
 
+    @RequireGlobalAdmin
     @PostMapping("/reload")
     public Result<Void> reload() {
         modelConfigService.reload();

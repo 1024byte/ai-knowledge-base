@@ -27,6 +27,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 /**
@@ -90,6 +91,8 @@ public class KnowledgeBaseService {
         if (userId == null) {
             throw new BusinessException(401, "未登录");
         }
+        // 创建知识库会直接获得 OWNER，属于系统级授权，避免只读用户自行提权
+        kbPermissionService.requireGlobalAdmin(userId);
 
         boolean inheritChunking = Boolean.TRUE.equals(request.getInheritChunking())
                 || (request.getChunkLength() == null && request.getOverlapLength() == null);
@@ -300,7 +303,10 @@ public class KnowledgeBaseService {
         if (kb == null) {
             throw new BusinessException(404, "知识库不存在");
         }
-        kbPermissionService.checkPermission(SecurityUtils.getCurrentUserId(), id, Role.VIEWER);
+        Role myRole = kbPermissionService.getRole(SecurityUtils.getCurrentUserId(), id);
+        if (myRole == null) {
+            throw new BusinessException(403, "无权限访问该知识库");
+        }
 
         KnowledgeBaseConfig config = knowledgeBaseConfigMapper.selectById(id);
 
@@ -313,6 +319,7 @@ public class KnowledgeBaseService {
         vo.setStatus(kb.getStatus());
         vo.setCreatedAt(kb.getCreatedAt());
         vo.setUpdatedAt(kb.getUpdatedAt());
+        vo.setMyRole(myRole.getCode());
 
         if (config != null) {
             vo.setSplitStrategy(config.getSplitStrategy());
@@ -340,8 +347,16 @@ public class KnowledgeBaseService {
                 .orderByDesc(KnowledgeBase::getUpdatedAt);
         List<KnowledgeBase> kbList = knowledgeBaseMapper.selectList(wrapper);
 
+        // 当前用户在各库的角色与各库配置都按批查询，避免列表页 N+1
+        Map<Long, Role> roleMap = kbPermissionService.getRoles(userId, visibleKbIds);
+        Map<Long, KnowledgeBaseConfig> configMap = knowledgeBaseConfigMapper.selectList(
+                        new LambdaQueryWrapper<KnowledgeBaseConfig>()
+                                .in(KnowledgeBaseConfig::getKbId, visibleKbIds))
+                .stream()
+                .collect(Collectors.toMap(KnowledgeBaseConfig::getKbId, config -> config, (first, second) -> first));
+
         return kbList.stream().map(kb -> {
-            KnowledgeBaseConfig config = knowledgeBaseConfigMapper.selectById(kb.getId());
+            KnowledgeBaseConfig config = configMap.get(kb.getId());
 
             KnowledgeBaseVO vo = new KnowledgeBaseVO();
             vo.setId(kb.getId());
@@ -352,6 +367,9 @@ public class KnowledgeBaseService {
             vo.setStatus(kb.getStatus());
             vo.setCreatedAt(kb.getCreatedAt());
             vo.setUpdatedAt(kb.getUpdatedAt());
+
+            Role myRole = roleMap.get(kb.getId());
+            vo.setMyRole(myRole == null ? null : myRole.getCode());
 
             if (config != null) {
                 vo.setSplitStrategy(config.getSplitStrategy());

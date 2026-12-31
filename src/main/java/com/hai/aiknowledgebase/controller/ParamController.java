@@ -1,6 +1,9 @@
 package com.hai.aiknowledgebase.controller;
 
+import com.hai.aiknowledgebase.annotation.RequireGlobalAdmin;
+import com.hai.aiknowledgebase.annotation.RequireKbRole;
 import com.hai.aiknowledgebase.common.Result;
+import com.hai.aiknowledgebase.common.Role;
 import com.hai.aiknowledgebase.dto.ParamApplyRequest;
 import com.hai.aiknowledgebase.dto.ParamDescRequest;
 import com.hai.aiknowledgebase.dto.ParamItemVO;
@@ -73,6 +76,7 @@ public class ParamController {
      * }
      * }</pre>
      */
+    @RequireKbRole(Role.ADMIN)
     @PostMapping("/save")
     public Result<Void> save(@Valid @RequestBody ParamSaveRequest request) {
         log.info("保存参数草稿: kbId={}, key={}, value={}",
@@ -92,6 +96,7 @@ public class ParamController {
      * { "paramKey": "rerank.maxDocs", "description": "单次 Rerank 最大候选数..." }
      * }</pre>
      */
+    @RequireGlobalAdmin
     @PostMapping("/description")
     public Result<Void> updateDescription(@Valid @RequestBody ParamDescRequest request) {
         log.info("更新参数描述: key={}", request.getParamKey());
@@ -108,6 +113,7 @@ public class ParamController {
      * { "kbId": 1, "paramKey": "retrieval.vectorMinScore" }
      * }</pre>
      */
+    @RequireKbRole(Role.ADMIN)
     @PostMapping("/apply")
     public Result<Void> apply(@Valid @RequestBody ParamApplyRequest request) {
         log.info("应用参数: kbId={}, key={}", request.getKbId(), request.getParamKey());
@@ -124,6 +130,7 @@ public class ParamController {
      * { "kbId": 1, "paramKey": "retrieval.vectorMinScore" }
      * }</pre>
      */
+    @RequireKbRole(Role.ADMIN)
     @PostMapping("/rollback")
     public Result<Void> rollback(@Valid @RequestBody ParamRollbackRequest request) {
         log.info("回退参数: kbId={}, key={}", request.getKbId(), request.getParamKey());
@@ -142,6 +149,7 @@ public class ParamController {
      * { "kbId": 1 }
      * }</pre>
      */
+    @RequireKbRole(Role.ADMIN)
     @PostMapping("/reset")
     public Result<Void> reset(@RequestBody(required = false) ParamResetRequest request) {
         Long kbId = request == null ? null : request.getKbId();

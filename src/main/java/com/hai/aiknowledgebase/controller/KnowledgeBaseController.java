@@ -1,6 +1,9 @@
 package com.hai.aiknowledgebase.controller;
 
+import com.hai.aiknowledgebase.annotation.RequireGlobalAdmin;
+import com.hai.aiknowledgebase.annotation.RequireKbRole;
 import com.hai.aiknowledgebase.common.Result;
+import com.hai.aiknowledgebase.common.Role;
 import com.hai.aiknowledgebase.dto.ChunkPreviewRequest;
 import com.hai.aiknowledgebase.dto.ChunkPreviewVO;
 import com.hai.aiknowledgebase.dto.KnowledgeBaseOptionVO;
@@ -61,6 +64,7 @@ public class KnowledgeBaseController {
      * @param request 创建请求
      * @return 创建后的知识库详情
      */
+    @RequireGlobalAdmin
     @PostMapping
     public Result<KnowledgeBaseVO> create(@Valid @RequestBody KnowledgeBaseRequest request) {
         log.info("创建知识库请求: name={}", request.getName());
@@ -115,6 +119,7 @@ public class KnowledgeBaseController {
      * @param request 更新请求（部分更新）
      * @return 更新后的知识库详情
      */
+    @RequireKbRole(value = Role.ADMIN, idParam = "id")
     @PutMapping("/{id}")
     public Result<KnowledgeBaseVO> update(@PathVariable Long id,
                                           @Valid @RequestBody KnowledgeBaseRequest request) {
@@ -194,6 +199,7 @@ public class KnowledgeBaseController {
      * @param id 知识库 ID
      * @return 成功无数据
      */
+    @RequireKbRole(value = Role.OWNER, idParam = "id")
     @DeleteMapping("/{id}")
     public Result<Void> delete(@PathVariable Long id) {
         log.info("删除知识库: id={}", id);
@@ -214,6 +220,7 @@ public class KnowledgeBaseController {
      * @param body 包含 {@code status} 字段，0-禁用，1-启用
      * @return 成功无数据
      */
+    @RequireKbRole(value = Role.ADMIN, idParam = "id")
     @PatchMapping("/{id}/status")
     public Result<Void> updateStatus(@PathVariable Long id, @RequestBody Map<String, Integer> body) {
         Integer status = body.get("status");

@@ -10,6 +10,7 @@ import com.hai.aiknowledgebase.retrieve.RankedResult;
 import com.hai.aiknowledgebase.retrieve.RetrievalCoordinator;
 import com.hai.aiknowledgebase.retrieve.AutoMergeService;
 import com.hai.aiknowledgebase.retrieve.AutoMergeService.PromptUnit;
+import com.hai.aiknowledgebase.retrieve.QueryInstruction;
 import com.hai.aiknowledgebase.retrieve.RefusalDecider;
 import com.hai.aiknowledgebase.entity.ChatHistory;
 import com.hai.aiknowledgebase.entity.TokenUsageLog;
@@ -1155,7 +1156,9 @@ public class ChatService {
     // ==================== 搜索接口（不变） ====================
     public List<SearchResult> search(String query, int topK) {
         log.info("搜索查询: {}", query);
-        Response<Embedding> queryEmbeddingResponse = embeddingModel.embed(query);
+        // 与检索链保持同一查询口径：BGE 系列 query 侧需要拼接检索指令
+        Response<Embedding> queryEmbeddingResponse = embeddingModel.embed(
+                QueryInstruction.apply(paramValueProvider, query));
         Embedding queryEmbedding = queryEmbeddingResponse.content();
 
         EmbeddingSearchRequest searchRequest = EmbeddingSearchRequest.builder()

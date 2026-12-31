@@ -69,6 +69,7 @@ public class PromptService {
     private final PromptVersionMapper versionMapper;
     private final PromptHistoryMapper historyMapper;
     private final UserMapper userMapper;
+    private final KbPermissionService kbPermissionService;
 
     // ==================== 运行时解析（供 PromptValueProvider 消费） ====================
 
@@ -400,8 +401,7 @@ public class PromptService {
 
     private Long requireAdmin() {
         Long userId = requireLogin();
-        User user = userMapper.selectById(userId);
-        if (user == null || !"ADMIN".equals(user.getRole())) {
+        if (!kbPermissionService.isGlobalAdmin(userId)) {
             throw new BusinessException(403, "无权限，需全局管理员");
         }
         return userId;

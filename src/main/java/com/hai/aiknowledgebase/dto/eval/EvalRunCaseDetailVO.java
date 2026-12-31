@@ -58,6 +58,9 @@ public class EvalRunCaseDetailVO {
     /** 生成层评测：模型生成的答案 */
     private String generatedAnswer;
 
+    /** 模型答案的引用映射：[n] → 送入提示词的子切片 */
+    private List<EvalAnswerSource> answerSources;
+
     /** 是否触发系统级拒答 */
     private Boolean refused;
     /** 拒答原因 */

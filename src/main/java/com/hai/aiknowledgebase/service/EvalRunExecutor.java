@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.hai.aiknowledgebase.dto.RecallTestRequest;
 import com.hai.aiknowledgebase.dto.RecallTestResponse;
+import com.hai.aiknowledgebase.dto.eval.EvalAnswerSource;
 import com.hai.aiknowledgebase.dto.eval.EvalMetricsSummary;
 import com.hai.aiknowledgebase.dto.eval.EvalRunConfig;
 import com.hai.aiknowledgebase.entity.EvalCase;
@@ -173,6 +174,7 @@ public class EvalRunExecutor {
                     // 生成层：拒答时直接写入拒答文案；否则仅在开关开启且有标准答案时生成。
                     // 生成结果只用于人工评分底稿与外部语义评测，不再计算字面覆盖率指标。
                     String generatedAnswer = null;
+                    List<EvalAnswerSource> answerSources = List.of();
                     if (refused) {
                         generatedAnswer = refusalText();
                     } else if (Boolean.TRUE.equals(run.getConfigSnapshot().getEnableAnswerGeneration())
@@ -180,8 +182,12 @@ public class EvalRunExecutor {
                             && !evalCase.getReferenceAnswer().isBlank()) {
                         // 不吞异常：答案生成失败（模型未配置 / 调用报错）直接让该 Case 失败并记录原因
                         List<TextSegment> segments = buildSegmentsFromResponse(response);
-                        generatedAnswer = answerGenerator.generateAnswer(
+                        EvalAnswerGenerator.GeneratedAnswer generated = answerGenerator.generateAnswer(
                                 evalCase.getQuery(), segments, run.getKbId(), "answer:run-" + runId);
+                        if (generated != null) {
+                            generatedAnswer = generated.text();
+                            answerSources = generated.sources();
+                        }
                     }
 
                     if (negativeCase) {
@@ -222,6 +228,7 @@ public class EvalRunExecutor {
                             .contentNdcgAt10(contentMetrics == null ? null : contentMetrics.ndcgAt(10))
                             .contentMrr(contentMetrics == null ? null : contentMetrics.mrr())
                             .generatedAnswer(generatedAnswer)
+                            .answerSources(answerSources)
                             .referenceAnswer(evalCase.getReferenceAnswer())
                             .refused(refused ? Boolean.TRUE : null)
                             .refusalReason(refusal.reason())
@@ -490,6 +497,7 @@ public class EvalRunExecutor {
             dev.langchain4j.data.document.Metadata metadata = new dev.langchain4j.data.document.Metadata();
             metadata.put("source", item.getSource() == null ? "未知来源" : item.getSource());
             metadata.put("document_id", item.getDocumentId());
+            metadata.put("chunk_id", item.getChunkId());
             if (chunk.getParentChunkId() != null) {
                 metadata.put("parent_chunk_id", chunk.getParentChunkId());
             }

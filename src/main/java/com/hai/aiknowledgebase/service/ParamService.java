@@ -155,7 +155,8 @@ public class ParamService {
      * @param kbId 知识库 ID，null 表示全局作用域
      */
     public List<ParamItemVO> list(Long kbId) {
-        requireLogin();
+        Long userId = requireLogin();
+        requireReadPermission(userId, kbId);
         String scopeType = scopeTypeOf(kbId);
 
         Map<String, String> effective = resolveAll(kbId);
@@ -200,7 +201,8 @@ public class ParamService {
      * @param paramKey 参数键（可空，空表示查询该作用域下全部历史）
      */
     public List<ParamHistory> history(Long kbId, String paramKey) {
-        requireLogin();
+        Long userId = requireLogin();
+        requireReadPermission(userId, kbId);
         String scopeType = scopeTypeOf(kbId);
         LambdaQueryWrapper<ParamHistory> wrapper = new LambdaQueryWrapper<ParamHistory>()
                 .eq(ParamHistory::getScopeType, scopeType)
@@ -389,12 +391,28 @@ public class ParamService {
         }
     }
 
-    private boolean isGlobalAdmin(Long userId) {
-        if (userId == null) {
-            return false;
+    /**
+     * 参数读取权限：全局参数仅系统管理员可读，库级参数要求对该库可见。
+     */
+    private void requireReadPermission(Long userId, Long kbId) {
+        if (kbId == null) {
+            kbPermissionService.requireGlobalAdmin(userId);
+            return;
         }
-        User user = userMapper.selectById(userId);
-        return user != null && "ADMIN".equals(user.getRole());
+        requireKbVisible(userId, kbId);
+    }
+
+    /**
+     * 校验当前用户对知识库的可见性（全局作用域直接放行）。
+     */
+    private void requireKbVisible(Long userId, Long kbId) {
+        if (kbId == null) {
+            return;
+        }
+        checkKbExists(kbId);
+        if (!kbPermissionService.hasRole(userId, kbId, Role.VIEWER)) {
+            throw new BusinessException(403, "无权限查看该知识库参数");
+        }
     }
 
     /**
@@ -403,12 +421,12 @@ public class ParamService {
      */
     private void requireAdminForScope(Long userId, Long kbId) {
         if (kbId == null) {
-            if (!isGlobalAdmin(userId)) {
+            if (!kbPermissionService.isGlobalAdmin(userId)) {
                 throw new BusinessException(403, "无权限操作全局参数，需全局管理员");
             }
         } else {
             checkKbExists(kbId);
-            if (!isGlobalAdmin(userId) && !kbPermissionService.hasRole(userId, kbId, Role.ADMIN)) {
+            if (!kbPermissionService.isGlobalAdmin(userId) && !kbPermissionService.hasRole(userId, kbId, Role.ADMIN)) {
                 throw new BusinessException(403, "无权限操作该知识库参数，需知识库管理员");
             }
         }

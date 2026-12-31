@@ -17,7 +17,6 @@ import com.hai.aiknowledgebase.entity.EvalRunCase;
 import com.hai.aiknowledgebase.entity.KnowledgeBase;
 import com.hai.aiknowledgebase.entity.KnowledgeDocument;
 import com.hai.aiknowledgebase.entity.KnowledgeDocumentChunk;
-import com.hai.aiknowledgebase.entity.User;
 import com.hai.aiknowledgebase.exception.BusinessException;
 import com.hai.aiknowledgebase.mapper.EvalBaselineMapper;
 import com.hai.aiknowledgebase.mapper.EvalCaseMapper;
@@ -33,7 +32,6 @@ import com.hai.aiknowledgebase.dto.eval.EvalQueryDraftRequest;
 import com.hai.aiknowledgebase.dto.eval.EvalQueryDraftVO;
 import dev.langchain4j.data.segment.TextSegment;
 import com.hai.aiknowledgebase.mapper.KnowledgeDocumentMapper;
-import com.hai.aiknowledgebase.mapper.UserMapper;
 import com.hai.aiknowledgebase.mapper.handler.JsonbTypeHandler;
 import com.hai.aiknowledgebase.security.SecurityUtils;
 import lombok.RequiredArgsConstructor;
@@ -80,7 +78,6 @@ public class EvalDatasetService {
     private final KnowledgeDocumentMapper documentMapper;
     private final KnowledgeDocumentChunkMapper chunkMapper;
     private final KnowledgeBaseMapper kbMapper;
-    private final UserMapper userMapper;
     private final KbPermissionService kbPermissionService;
     private final EvalCaseGenerateExecutor generateExecutor;
     private final EvalAnswerGenerator answerGenerator;
@@ -976,8 +973,7 @@ public class EvalDatasetService {
         if (Objects.equals(dataset.getCreatedBy(), userId)) {
             return;
         }
-        User user = userMapper.selectById(userId);
-        if (user == null || !"ADMIN".equals(user.getRole())) {
+        if (!kbPermissionService.isGlobalAdmin(userId)) {
             throw new BusinessException(403, "仅评测集创建人或管理员可删除");
         }
     }

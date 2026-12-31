@@ -20,7 +20,6 @@ import com.hai.aiknowledgebase.entity.EvalDataset;
 import com.hai.aiknowledgebase.entity.EvalRun;
 import com.hai.aiknowledgebase.entity.EvalRunCase;
 import com.hai.aiknowledgebase.entity.KnowledgeBase;
-import com.hai.aiknowledgebase.entity.User;
 import com.hai.aiknowledgebase.exception.BusinessException;
 import com.hai.aiknowledgebase.mapper.EvalBaselineMapper;
 import com.hai.aiknowledgebase.mapper.EvalCaseMapper;
@@ -28,7 +27,6 @@ import com.hai.aiknowledgebase.mapper.EvalDatasetMapper;
 import com.hai.aiknowledgebase.mapper.EvalRunCaseMapper;
 import com.hai.aiknowledgebase.mapper.EvalRunMapper;
 import com.hai.aiknowledgebase.mapper.KnowledgeBaseMapper;
-import com.hai.aiknowledgebase.mapper.UserMapper;
 import com.hai.aiknowledgebase.mapper.handler.JsonbTypeHandler;
 import com.hai.aiknowledgebase.model.ModelConfigService;
 import com.hai.aiknowledgebase.security.SecurityUtils;
@@ -86,7 +84,6 @@ public class EvalRunService {
     private final EvalDatasetMapper datasetMapper;
     private final EvalCaseMapper caseMapper;
     private final KnowledgeBaseMapper kbMapper;
-    private final UserMapper userMapper;
     private final KbPermissionService kbPermissionService;
     private final ParamService paramService;
     private final ParamValueProvider paramValueProvider;
@@ -254,7 +251,7 @@ public class EvalRunService {
     public void delete(Long id) {
         EvalRun run = requireRun(id);
         Long userId = SecurityUtils.getCurrentUserId();
-        if (!Objects.equals(run.getCreatedBy(), userId) && !isGlobalAdmin(userId)) {
+        if (!Objects.equals(run.getCreatedBy(), userId) && !kbPermissionService.isGlobalAdmin(userId)) {
             throw new BusinessException(403, "仅运行创建人或管理员可删除");
         }
         if ("PENDING".equals(run.getState()) || "RUNNING".equals(run.getState())) {
@@ -1070,6 +1067,7 @@ public class EvalRunService {
                 .retrievedScores(c.getRetrievedScores())
                 .referenceAnswer(c.getReferenceAnswer())
                 .generatedAnswer(c.getGeneratedAnswer())
+                .answerSources(c.getAnswerSources())
                 .refused(c.getRefused())
                 .refusalReason(c.getRefusalReason())
                 .negative(EvalDatasetService.isNegativeCase(c.getTags()))
@@ -1103,11 +1101,6 @@ public class EvalRunService {
     private String kbName(Long id) {
         KnowledgeBase kb = id == null ? null : kbMapper.selectById(id);
         return kb == null ? null : kb.getName();
-    }
-
-    private boolean isGlobalAdmin(Long userId) {
-        User user = userId == null ? null : userMapper.selectById(userId);
-        return user != null && "ADMIN".equals(user.getRole());
     }
 
     private List<String> parseStates(String state) {

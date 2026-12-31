@@ -31,4 +31,9 @@ public class KnowledgeBaseVO {
     // ==================== 高级配置（knowledge_base_config 表） ====================
 
     private String splitStrategy;
+
+    // ==================== 当前用户权限 ====================
+
+    /** 当前用户在该知识库中的角色（OWNER/ADMIN/EDITOR/VIEWER），不可见时为 null */
+    private String myRole;
 }

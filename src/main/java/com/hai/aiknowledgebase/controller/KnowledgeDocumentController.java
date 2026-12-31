@@ -1,7 +1,10 @@
 package com.hai.aiknowledgebase.controller;
 
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.hai.aiknowledgebase.annotation.KbResource;
+import com.hai.aiknowledgebase.annotation.RequireKbRole;
 import com.hai.aiknowledgebase.common.Result;
+import com.hai.aiknowledgebase.common.Role;
 import com.hai.aiknowledgebase.dto.BatchChunkResult;
 import com.hai.aiknowledgebase.dto.KnowledgeDocumentChunksSaveDTO;
 import com.hai.aiknowledgebase.dto.KnowledgeDocumentChunksVO;
@@ -105,6 +108,7 @@ public class KnowledgeDocumentController {
      * @param kbId          所属知识库 ID
      * @return 上传结果（含解析/向量化状态）
      */
+    @RequireKbRole(Role.EDITOR)
     @PostMapping("/upload")
     public Result<KnowledgeDocumentUploadVO> upload(@RequestParam("file") MultipartFile file,
                                                       @RequestParam("title") String title,
@@ -213,6 +217,7 @@ public class KnowledgeDocumentController {
      * @param id 文档 ID
      * @return 被删除的文档信息
      */
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DOCUMENT)
     @DeleteMapping("/{id}")
     public Result<KnowledgeDocumentVO> delete(@PathVariable Long id) {
         log.info("收到文档删除请求: id={}", id);
@@ -271,6 +276,7 @@ public class KnowledgeDocumentController {
      * @param id 文档 ID
      * @return 文档详情（status=1，前端展示"解析中"）
      */
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DOCUMENT)
     @PostMapping("/{id}/parse")
     public Result<KnowledgeDocumentVO> parse(@PathVariable Long id) {
         log.info("收到文档解析请求: id={}", id);
@@ -368,6 +374,7 @@ public class KnowledgeDocumentController {
      * @param request 编辑请求（含 content、confirm）
      * @return 空数据
      */
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DOCUMENT)
     @PutMapping("/{id}/content")
     public Result<Void> updateContent(@PathVariable Long id,
                                       @RequestBody KnowledgeDocumentContentUpdateDTO request) {
@@ -505,6 +512,7 @@ public class KnowledgeDocumentController {
      * @param dto 保存请求（含切片列表与确认标记）
      * @return 空数据
      */
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DOCUMENT)
     @PutMapping("/{id}/chunks")
     public Result<Void> saveChunks(@PathVariable Long id,
                                    @RequestBody KnowledgeDocumentChunksSaveDTO dto) {
@@ -535,6 +543,7 @@ public class KnowledgeDocumentController {
      * @param id 文档 ID
      * @return 空数据（成功）或异常（失败）
      */
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DOCUMENT)
     @PostMapping("/{id}/auto-chunk")
     public Result<Void> autoChunk(@PathVariable Long id) {
         log.info("收到快速切片请求: id={}", id);
@@ -599,6 +608,7 @@ public class KnowledgeDocumentController {
      * @param id 文档 ID
      * @return 文档 VO（status=1，parseStatus=parsed, vectorStatus=unvectorized）
      */
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DOCUMENT)
     @PostMapping("/{id}/vectorize")
     public Result<KnowledgeDocumentVO> vectorize(@PathVariable Long id) {
         log.info("收到向量化请求: id={}", id);

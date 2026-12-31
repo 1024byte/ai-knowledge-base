@@ -56,6 +56,19 @@ public class RefreshTokenService {
                 .eq(RefreshToken::getDeviceId, deviceId));
     }
 
+    /**
+     * 计算该设备下一次登录应使用的令牌版本号。
+     *
+     * <p>版本单调递增，保证登出/改密后旧 access token 不会因为重新登录又被"复活"。</p>
+     */
+    public int nextVersion(Long userId, String deviceId) {
+        RefreshToken existing = findByUserIdAndDeviceId(userId, deviceId);
+        if (existing == null || existing.getVersion() == null) {
+            return 1;
+        }
+        return existing.getVersion() + 1;
+    }
+
     public RefreshToken findByUserIdAndDeviceIdForRefresh(Long userId, String deviceId) {
         return refreshTokenMapper.selectOne(new LambdaQueryWrapper<RefreshToken>()
                 .eq(RefreshToken::getUserId, userId)

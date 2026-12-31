@@ -24,6 +24,26 @@ import org.springframework.security.web.authentication.UsernamePasswordAuthentic
 @RequiredArgsConstructor
 public class SecurityConfig {
 
+    /**
+     * 匿名可访问路径白名单。
+     *
+     * <p>同时供 {@code KbAuthCoverageAuditor} 做端点覆盖审计，避免两处规则漂移。
+     * 新增白名单路径时必须确认上方不存在需要鉴权的业务数据。</p>
+     */
+    public static final String[] PERMIT_ALL = {
+            "/api/auth/login",
+            "/api/auth/refresh",
+            "/api/auth/logout",
+            "/actuator/**",
+            "/v3/api-docs/**",
+            "/swagger-ui/**",
+            "/swagger-ui.html",
+            "/sw.js",
+            "/manifest.json",
+            "/favicon.ico",
+            "/robots.txt"
+    };
+
     private final JwtAuthFilter jwtAuthFilter;
     private final ObjectMapper objectMapper;
 
@@ -45,26 +65,7 @@ public class SecurityConfig {
                 .headers(headers -> headers.frameOptions(frameOptions -> frameOptions.disable()))
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
-                        .requestMatchers(
-                                "/api/auth/login",
-                                "/api/auth/refresh",
-                                "/api/auth/logout"
-                        ).permitAll()
-                        .requestMatchers("/api/documents/**").permitAll()
-                        .requestMatchers("/api/chat/**").authenticated()
-                        .requestMatchers("/api/auth/debug/fix-password/**").permitAll()
-                        .requestMatchers(
-                                "/actuator/**",
-                                "/v3/api-docs/**",
-                                "/swagger-ui/**",
-                                "/swagger-ui.html"
-                        ).permitAll()
-                        .requestMatchers(
-                                "/sw.js",
-                                "/manifest.json",
-                                "/favicon.ico",
-                                "/robots.txt"
-                        ).permitAll()
+                        .requestMatchers(PERMIT_ALL).permitAll()
                         .anyRequest().authenticated()
                 )
                 .exceptionHandling(ex -> ex

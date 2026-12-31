@@ -5,6 +5,8 @@ import com.hai.aiknowledgebase.config.ThresholdsConfig;
 import com.hai.aiknowledgebase.dto.RecallTestRequest;
 import com.hai.aiknowledgebase.dto.RecallTestResponse;
 import com.hai.aiknowledgebase.exception.BusinessException;
+import com.hai.aiknowledgebase.security.SecurityUtils;
+import com.hai.aiknowledgebase.service.KbPermissionService;
 import com.hai.aiknowledgebase.service.ParamValueProvider;
 import com.hai.aiknowledgebase.service.RecallTestService;
 import lombok.RequiredArgsConstructor;
@@ -15,7 +17,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.HashSet;
 import java.util.Set;
 
 /**
@@ -33,6 +35,7 @@ public class RecallTestController {
     private final RecallTestService recallTestService;
     private final ThresholdsConfig thresholdsConfig;
     private final ParamValueProvider paramValueProvider;
+    private final KbPermissionService kbPermissionService;
 
     @PostMapping("/run")
     public Result<RecallTestResponse> run(@RequestBody RecallTestRequest request) {
@@ -46,6 +49,16 @@ public class RecallTestController {
         }
         if (request.getKbIds() == null || request.getKbIds().isEmpty()) {
             throw new BusinessException(400, "检索范围不能为空");
+        }
+        Long userId = SecurityUtils.getCurrentUserId();
+        if (userId == null) {
+            throw new BusinessException(401, "未登录");
+        }
+        Set<Long> visibleKbIds = new HashSet<>(kbPermissionService.getVisibleKbIds(userId));
+        for (Long kbId : request.getKbIds()) {
+            if (kbId == null || !visibleKbIds.contains(kbId)) {
+                throw new BusinessException(403, "存在无权访问的知识库");
+            }
         }
         if (request.getDocumentIds() == null) {
             request.setDocumentIds(new ArrayList<>());

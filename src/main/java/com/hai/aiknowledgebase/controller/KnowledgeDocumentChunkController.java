@@ -1,6 +1,9 @@
 package com.hai.aiknowledgebase.controller;
 
+import com.hai.aiknowledgebase.annotation.KbResource;
+import com.hai.aiknowledgebase.annotation.RequireKbRole;
 import com.hai.aiknowledgebase.common.Result;
+import com.hai.aiknowledgebase.common.Role;
 import com.hai.aiknowledgebase.common.Role;
 import com.hai.aiknowledgebase.dto.ChunkVectorStatusVO;
 import com.hai.aiknowledgebase.dto.KnowledgeDocumentChunkMergeDTO;
@@ -59,6 +62,7 @@ public class KnowledgeDocumentChunkController {
      * <p>修改片段文本或元数据，token 数由服务端自动重算；文档已向量化时
      * 异步重算该片段的向量与 BM25 索引，其余片段不受影响。</p>
      */
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.CHUNK)
     @PutMapping("/{chunkId}")
     public Result<KnowledgeDocumentChunksVO.ChunkItem> updateChunk(
             @PathVariable Long chunkId,
@@ -73,6 +77,7 @@ public class KnowledgeDocumentChunkController {
      *
      * <p>将多个相邻片段合并为单个片段，合并文本为各片段文本的拼接。</p>
      */
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DOCUMENT, idParam = "documentId")
     @PostMapping("/merge")
     public Result<KnowledgeDocumentChunksVO.ChunkItem> mergeChunks(
             @RequestBody KnowledgeDocumentChunkMergeDTO dto) {
@@ -87,6 +92,7 @@ public class KnowledgeDocumentChunkController {
      *
      * <p>将单个片段拆分为多个片段，拆分后的文本由请求体提供。</p>
      */
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DOCUMENT, idParam = "documentId")
     @PostMapping("/split")
     public Result<List<KnowledgeDocumentChunksVO.ChunkItem>> splitChunk(
             @RequestBody KnowledgeDocumentChunkSplitDTO dto) {
@@ -117,6 +123,7 @@ public class KnowledgeDocumentChunkController {
      * <p>物理删除片段，同步清理 BM25 索引、异步清理向量，删除后重排剩余片段序号
      * 并重算文档 chunkCount/tokenCount；若删光全部片段则将文档重置为「待向量化」。</p>
      */
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.CHUNK, idParam = "chunkId")
     @DeleteMapping("/{chunkId}")
     public Result<Void> deleteChunk(@PathVariable Long chunkId) {
         log.info("删除片段: chunkId={}", chunkId);
@@ -131,6 +138,7 @@ public class KnowledgeDocumentChunkController {
      * 立即返回 202 与状态快照。前端可通过 {@code GET /{chunkId}/status} 轮询完成状态。
      * 片段仍在处理中（10 分钟内）时返回 400。</p>
      */
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.CHUNK)
     @PostMapping("/{chunkId}/revectorize")
     @ResponseStatus(HttpStatus.ACCEPTED)
     public Result<ChunkVectorStatusVO> revectorizeChunk(@PathVariable Long chunkId) {

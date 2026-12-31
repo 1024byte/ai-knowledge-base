@@ -2,7 +2,6 @@ package com.hai.aiknowledgebase.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.hai.aiknowledgebase.common.Role;
-import com.hai.aiknowledgebase.dto.KbMemberCreateRequest;
 import com.hai.aiknowledgebase.dto.KbMemberRequest;
 import com.hai.aiknowledgebase.dto.KbMemberVO;
 import com.hai.aiknowledgebase.entity.KbMember;
@@ -14,7 +13,6 @@ import com.hai.aiknowledgebase.mapper.UserMapper;
 import com.hai.aiknowledgebase.security.SecurityUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -44,7 +42,6 @@ public class KbMemberService {
     private final UserMapper userMapper;
     private final KnowledgeBaseMapper knowledgeBaseMapper;
     private final KbPermissionService kbPermissionService;
-    private final PasswordEncoder passwordEncoder;
 
     // ======================== 查询 ========================
 
@@ -110,67 +107,6 @@ public class KbMemberService {
             doUpdateRole(existing, targetRole, operatorId, kbId);
         }
     }
-
-    /**
-     * 创建成员：一步完成「创建用户（若不存在）+ 加入知识库」。
-     *
-     * <p>用户名已存在时复用该用户直接加入（忽略 password）；否则创建新用户
-     * （系统角色 USER、状态 active，密码 BCrypt 加密）。</p>
-     *
-     * @param kbId    知识库 ID
-     * @param request 创建请求（username + password + role + email）
-     */
-    @Transactional
-    public void createMember(Long kbId, KbMemberCreateRequest request) {
-        Long operatorId = requireLogin();
-        checkManagePermission(operatorId, kbId);
-
-        String username = request.getUsername() == null ? null : request.getUsername().trim();
-        if (username == null || username.isEmpty()) {
-            throw new BusinessException(400, "用户名不能为空");
-        }
-        Role targetRole = parseRole(request.getRole());
-
-        // 查找或创建用户
-        User user = userMapper.selectOne(new LambdaQueryWrapper<User>()
-                .eq(User::getUsername, username));
-        Long targetUserId;
-        if (user == null) {
-            if (request.getPassword() == null || request.getPassword().isEmpty()) {
-                throw new BusinessException(400, "密码不能为空");
-            }
-            if (request.getPassword().length() < 6) {
-                throw new BusinessException(400, "密码长度至少6位");
-            }
-            user = new User();
-            user.setUsername(username);
-            user.setPassword(passwordEncoder.encode(request.getPassword()));
-            user.setEmail(request.getEmail());
-            user.setRole("USER");
-            user.setStatus("active");
-            userMapper.insert(user);
-            targetUserId = user.getId();
-            log.info("创建用户成功: userId={}, username={}", targetUserId, username);
-        } else {
-            targetUserId = user.getId();
-        }
-
-        // 加入成员（幂等：已是成员则更新角色）
-        KbMember existing = findMember(kbId, targetUserId);
-        if (existing == null) {
-            KbMember member = new KbMember();
-            member.setKbId(kbId);
-            member.setUserId(targetUserId);
-            member.setRole(targetRole.getCode());
-            member.setCreatedBy(operatorId);
-            kbMemberMapper.insert(member);
-            log.info("创建成员成功: kbId={}, userId={}, role={}", kbId, targetUserId, targetRole.getCode());
-        } else {
-            doUpdateRole(existing, targetRole, operatorId, kbId);
-        }
-    }
-
-    // ======================== 修改角色 ========================
 
     /**
      * 修改成员角色。

@@ -1,6 +1,9 @@
 package com.hai.aiknowledgebase.controller;
 
+import com.hai.aiknowledgebase.annotation.KbResource;
+import com.hai.aiknowledgebase.annotation.RequireKbRole;
 import com.hai.aiknowledgebase.common.Result;
+import com.hai.aiknowledgebase.common.Role;
 import com.hai.aiknowledgebase.dto.eval.EvalAblationVO;
 import com.hai.aiknowledgebase.dto.eval.EvalBaselineRequest;
 import com.hai.aiknowledgebase.dto.eval.EvalBaselineVO;
@@ -68,29 +71,34 @@ public class EvaluationController {
         return Result.success(datasetService.detail(id));
     }
 
+    @RequireKbRole(Role.EDITOR)
     @PostMapping("/datasets")
     public Result<Map<String, Long>> createDataset(@RequestBody DatasetRequest request) {
         return Result.success(Map.of("id", datasetService.create(
                 request.kbId(), request.name(), request.description())));
     }
 
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DATASET)
     @PutMapping("/datasets/{id}")
     public Result<Void> updateDataset(@PathVariable Long id, @RequestBody DatasetRequest request) {
         datasetService.update(id, request.name(), request.description());
         return Result.success();
     }
 
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DATASET)
     @DeleteMapping("/datasets/{id}")
     public Result<Void> deleteDataset(@PathVariable Long id) {
         datasetService.delete(id);
         return Result.success();
     }
 
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DATASET)
     @PostMapping("/datasets/{id}/cases")
     public Result<Map<String, Long>> addCase(@PathVariable Long id, @RequestBody EvalCaseRequest request) {
         return Result.success(Map.of("id", datasetService.addCase(id, request)));
     }
 
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DATASET)
     @PostMapping("/datasets/{id}/cases/batch")
     public Result<Map<String, Object>> addCases(@PathVariable Long id,
                                                 @RequestBody EvalCaseRequest.Batch request) {
@@ -109,6 +117,7 @@ public class EvaluationController {
      *                  questionsPerChunk 默认 2（范围 1~3）；
      *                  answerPolicy 可选（标准答案保留策略）
      */
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DATASET)
     @PostMapping("/datasets/{id}/cases/generate")
     public Result<Map<String, Object>> generateCases(@PathVariable Long id,
                                                      @RequestBody GenerateRequest request) {
@@ -130,6 +139,7 @@ public class EvaluationController {
         return Result.success();
     }
 
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DATASET)
     @PostMapping("/datasets/{id}/cases/reference-draft")
     public Result<EvalReferenceDraftVO> referenceDraft(@PathVariable Long id,
                                                        @RequestBody EvalReferenceDraftRequest request) {
@@ -137,12 +147,14 @@ public class EvaluationController {
     }
 
     /** 依据所选证据切片反推问题草稿：只返回文本，不落库。 */
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DATASET)
     @PostMapping("/datasets/{id}/cases/query-draft")
     public Result<EvalQueryDraftVO> queryDraft(@PathVariable Long id,
                                                @RequestBody EvalQueryDraftRequest request) {
         return Result.success(datasetService.generateQueryDraft(id, request));
     }
 
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DATASET)
     @PutMapping("/datasets/{id}/cases/{caseId}")
     public Result<Void> updateCase(@PathVariable Long id, @PathVariable Long caseId,
                                    @RequestBody EvalCaseRequest request) {
@@ -150,6 +162,7 @@ public class EvaluationController {
         return Result.success();
     }
 
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DATASET)
     @DeleteMapping("/datasets/{id}/cases/{caseId}")
     public Result<Void> deleteCase(@PathVariable Long id, @PathVariable Long caseId) {
         datasetService.deleteCase(id, caseId);
@@ -157,12 +170,14 @@ public class EvaluationController {
     }
 
     /** 批量确认 Case：确认后才参与正式跑批。 */
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DATASET)
     @PostMapping("/datasets/{id}/cases/review")
     public Result<Map<String, Object>> reviewCases(@PathVariable Long id,
                                                    @RequestBody EvalCaseReviewRequest request) {
         return Result.success(Map.of("reviewed", datasetService.reviewCases(id, request.getCaseIds())));
     }
 
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DATASET)
     @PostMapping("/datasets/{id}/import")
     public Result<Map<String, Object>> importCases(@PathVariable Long id,
                                                    @RequestParam("file") MultipartFile file) {
@@ -178,6 +193,7 @@ public class EvaluationController {
                 .body(datasetService.exportDataset(id));
     }
 
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.DATASET, idParam = "datasetId")
     @PostMapping("/runs")
     public Result<Map<String, Long>> createRun(@RequestBody EvalRunCreateRequest request) {
         return Result.success(Map.of("id", runService.create(request)));
@@ -201,12 +217,14 @@ public class EvaluationController {
         return Result.success(runService.detail(id));
     }
 
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.RUN)
     @PostMapping("/runs/{id}/cancel")
     public Result<Void> cancelRun(@PathVariable Long id) {
         runService.cancel(id);
         return Result.success();
     }
 
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.RUN)
     @PostMapping("/runs/{id}/baseline")
     public Result<EvalBaselineVO> createBaseline(@PathVariable Long id,
                                                  @RequestBody EvalBaselineRequest request) {
@@ -262,6 +280,7 @@ public class EvaluationController {
         return Result.success(trendService.trend(id, limit, metrics, configHash));
     }
 
+    @RequireKbRole(value = Role.EDITOR, resource = KbResource.RUN)
     @DeleteMapping("/runs/{id}")
     public Result<Void> deleteRun(@PathVariable Long id) {
         runService.delete(id);

@@ -27,7 +27,7 @@ import org.springframework.web.bind.annotation.RestController;
  * <table>
  *   <tr><th>方法</th><th>路径</th><th>说明</th></tr>
  *   <tr><td>GET</td><td>/api/admin/users</td><td>分页查询账号</td></tr>
- *   <tr><td>POST</td><td>/api/admin/users</td><td>创建账号（不绑库）</td></tr>
+ *   <tr><td>POST</td><td>/api/admin/users</td><td>创建账号（可选默认知识库，以只读身份加入）</td></tr>
  *   <tr><td>PUT</td><td>/api/admin/users/{id}/status</td><td>停用 / 启用</td></tr>
  *   <tr><td>PUT</td><td>/api/admin/users/{id}/role</td><td>调整系统角色</td></tr>
  *   <tr><td>PUT</td><td>/api/admin/users/{id}/password</td><td>重置密码</td></tr>

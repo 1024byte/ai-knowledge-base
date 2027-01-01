@@ -2,15 +2,19 @@ package com.hai.aiknowledgebase.service;
 
 import com.hai.aiknowledgebase.dto.AdminUserCreateRequest;
 import com.hai.aiknowledgebase.dto.ChangePasswordRequest;
+import com.hai.aiknowledgebase.entity.KbMember;
+import com.hai.aiknowledgebase.entity.KnowledgeBase;
 import com.hai.aiknowledgebase.entity.User;
 import com.hai.aiknowledgebase.exception.BusinessException;
 import com.hai.aiknowledgebase.mapper.KbMemberMapper;
+import com.hai.aiknowledgebase.mapper.KnowledgeBaseMapper;
 import com.hai.aiknowledgebase.mapper.UserMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -39,6 +43,9 @@ class UserAccountServiceTest {
 
     @Mock
     private KbMemberMapper kbMemberMapper;
+
+    @Mock
+    private KnowledgeBaseMapper knowledgeBaseMapper;
 
     @Mock
     private PasswordEncoder passwordEncoder;
@@ -110,6 +117,61 @@ class UserAccountServiceTest {
         assertThat(vo.getStatus()).isEqualTo("active");
         assertThat(vo.getUsername()).isEqualTo("zhangsan");
     }
+
+    @Test
+    @DisplayName("未选默认知识库：不写入成员、所属知识库数为 0")
+    void createShouldNotJoinAnyKbByDefault() {
+        AdminUserCreateRequest request = createRequest("zhangsan", "abc12345", "USER");
+        when(userMapper.selectCount(any())).thenReturn(0L);
+        when(passwordEncoder.encode("abc12345")).thenReturn("hashed");
+        when(userMapper.insert(any(User.class))).thenReturn(1);
+
+        var vo = userAccountService.create(request);
+
+        assertThat(vo.getKbCount()).isZero();
+        verify(kbMemberMapper, never()).insert(any(KbMember.class));
+    }
+
+    @Test
+    @DisplayName("指定默认知识库：以只读身份写入成员并计入所属知识库数")
+    void createShouldJoinDefaultKbAsViewer() {
+        AdminUserCreateRequest request = createRequest("lisi", "abc12345", "USER");
+        request.setDefaultKbId(9L);
+        when(userMapper.selectCount(any())).thenReturn(0L);
+        when(passwordEncoder.encode("abc12345")).thenReturn("hashed");
+        when(knowledgeBaseMapper.selectById(9L)).thenReturn(knowledgeBase(9L));
+        when(userMapper.insert(any(User.class))).thenAnswer(invocation -> {
+            ((User) invocation.getArgument(0)).setId(20L);
+            return 1;
+        });
+
+        var vo = userAccountService.create(request);
+
+        ArgumentCaptor<KbMember> captor = ArgumentCaptor.forClass(KbMember.class);
+        verify(kbMemberMapper).insert(captor.capture());
+        KbMember member = captor.getValue();
+        assertThat(member.getKbId()).isEqualTo(9L);
+        assertThat(member.getUserId()).isEqualTo(20L);
+        assertThat(member.getRole()).isEqualTo("VIEWER");
+        assertThat(member.getCreatedBy()).isEqualTo(OPERATOR_ID);
+        assertThat(vo.getKbCount()).isEqualTo(1L);
+    }
+
+    @Test
+    @DisplayName("默认知识库不存在：返回 404 且不创建账号")
+    void createShouldRejectMissingDefaultKb() {
+        AdminUserCreateRequest request = createRequest("lisi", "abc12345", "USER");
+        request.setDefaultKbId(99L);
+        when(userMapper.selectCount(any())).thenReturn(0L);
+        when(knowledgeBaseMapper.selectById(99L)).thenReturn(null);
+
+        assertThatThrownBy(() -> userAccountService.create(request))
+                .isInstanceOf(BusinessException.class)
+                .extracting("code").isEqualTo(404);
+        verify(userMapper, never()).insert(any(User.class));
+        verify(kbMemberMapper, never()).insert(any(KbMember.class));
+    }
+
 
     @Test
     @DisplayName("不能停用自己的账号")
@@ -235,6 +297,13 @@ class UserAccountServiceTest {
         request.setPassword(password);
         request.setRole(role);
         return request;
+    }
+
+    private KnowledgeBase knowledgeBase(Long id) {
+        KnowledgeBase kb = new KnowledgeBase();
+        kb.setId(id);
+        kb.setName("默认库");
+        return kb;
     }
 
     private User user(Long id, String username, String role, String status) {

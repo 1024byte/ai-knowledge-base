@@ -49,7 +49,8 @@ public class AuthSessionService {
         if (userId == null || deviceId == null) {
             return false;
         }
-        String key = userId + ":" + deviceId;
+        // 缓存必须带版本号：否则登录/刷新换到新版本后，仍会命中上一个版本的失效结果，导致刚登录就 401
+        String key = userId + ":" + deviceId + ":" + tokenVersion;
         long now = System.currentTimeMillis();
 
         SessionState state = cache.get(key);

@@ -23,4 +23,7 @@ public class AdminUserCreateRequest {
 
     /** 系统角色：USER / ADMIN，缺省 USER */
     private String role;
+
+    /** 默认知识库 ID：填了就以 VIEWER 身份加入该库，让新账号登录后立刻有内容可看 */
+    private Long defaultKbId;
 }

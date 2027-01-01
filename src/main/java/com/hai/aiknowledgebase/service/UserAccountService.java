@@ -2,6 +2,7 @@ package com.hai.aiknowledgebase.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.hai.aiknowledgebase.common.Role;
 import com.hai.aiknowledgebase.dto.AdminUserCreateRequest;
 import com.hai.aiknowledgebase.dto.AdminUserVO;
 import com.hai.aiknowledgebase.dto.ChangePasswordRequest;
@@ -10,6 +11,7 @@ import com.hai.aiknowledgebase.entity.KbMember;
 import com.hai.aiknowledgebase.entity.User;
 import com.hai.aiknowledgebase.exception.BusinessException;
 import com.hai.aiknowledgebase.mapper.KbMemberMapper;
+import com.hai.aiknowledgebase.mapper.KnowledgeBaseMapper;
 import com.hai.aiknowledgebase.mapper.UserMapper;
 import com.hai.aiknowledgebase.security.SecurityUtils;
 import lombok.RequiredArgsConstructor;
@@ -46,6 +48,7 @@ public class UserAccountService {
 
     private final UserMapper userMapper;
     private final KbMemberMapper kbMemberMapper;
+    private final KnowledgeBaseMapper knowledgeBaseMapper;
     private final PasswordEncoder passwordEncoder;
     private final RefreshTokenService refreshTokenService;
     private final KbPermissionService kbPermissionService;
@@ -86,11 +89,12 @@ public class UserAccountService {
     // ======================== 创建 ========================
 
     /**
-     * 创建账号（不绑定知识库）。
+     * 创建账号，可选地以只读身份加入一个默认知识库。
      */
     @Transactional
     public AdminUserVO create(AdminUserCreateRequest request) {
         requireAdmin();
+        Long operatorId = SecurityUtils.getCurrentUserId();
 
         String username = request.getUsername() == null ? "" : request.getUsername().trim();
         if (username.length() < 3 || username.length() > 50) {
@@ -102,6 +106,10 @@ public class UserAccountService {
         validatePassword(request.getPassword());
         String role = request.getRole() == null || request.getRole().isBlank()
                 ? ROLE_USER : normalizeRole(request.getRole());
+        Long defaultKbId = request.getDefaultKbId();
+        if (defaultKbId != null && knowledgeBaseMapper.selectById(defaultKbId) == null) {
+            throw new BusinessException(404, "默认知识库不存在");
+        }
 
         User user = new User();
         user.setUsername(username);
@@ -111,8 +119,18 @@ public class UserAccountService {
         user.setStatus(STATUS_ACTIVE);
         userMapper.insert(user);
 
-        log.info("创建账号: userId={}, username={}, role={}", user.getId(), username, role);
-        return toVO(user, 0L);
+        if (defaultKbId != null) {
+            KbMember member = new KbMember();
+            member.setKbId(defaultKbId);
+            member.setUserId(user.getId());
+            member.setRole(Role.VIEWER.getCode());
+            member.setCreatedBy(operatorId);
+            kbMemberMapper.insert(member);
+        }
+
+        log.info("创建账号: userId={}, username={}, role={}, defaultKbId={}",
+                user.getId(), username, role, defaultKbId);
+        return toVO(user, defaultKbId == null ? 0L : 1L);
     }
 
     // ======================== 状态 ========================
